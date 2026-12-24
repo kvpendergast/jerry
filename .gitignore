@@ -1,0 +1,12 @@
+.env
+src/deskbot_sim/.env
+build/
+install/
+log/
+.venv/
+__pycache__/
+*.pyc
+*.log
+*.db
+*.onnx
+*.wav

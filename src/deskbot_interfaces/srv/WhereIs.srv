@@ -1,0 +1,6 @@
+string label
+---
+bool found
+float64 pan
+float64 tilt
+float64 seconds_ago

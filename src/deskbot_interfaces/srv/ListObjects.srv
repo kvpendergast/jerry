@@ -1,0 +1,5 @@
+---
+string[] labels
+float64[] pan
+float64[] tilt
+float64[] seconds_ago

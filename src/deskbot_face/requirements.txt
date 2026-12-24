@@ -1,0 +1,13 @@
+# ROS Jazzy's rclpy is built against NumPy 1.26. Do not let pip install NumPy 2.
+numpy==1.26.4
+onnxruntime==1.32.0
+opencv-python-headless==4.11.0.86
+onnx==1.23.2
+tqdm
+requests
+scipy
+scikit-image
+# insightface declares a dependency on opencv-python (the GUI build).
+# Install it afterwards with --no-deps so this headless wheel stays the only cv2.
+#   pip install -r requirements.txt
+#   pip install --no-deps insightface==2.1

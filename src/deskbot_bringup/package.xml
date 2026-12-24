@@ -1,0 +1,23 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>deskbot_bringup</name>
+  <version>0.0.0</version>
+  <description>Launch files that start the Deskbot PC-side nodes.</description>
+  <maintainer email="8241296+kvpendergast@users.noreply.github.com">kvpendergast</maintainer>
+  <license>MIT</license>
+
+  <buildtool_depend>ament_python</buildtool_depend>
+
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>deskbot_face</exec_depend>
+  <exec_depend>deskbot_memory</exec_depend>
+  <exec_depend>deskbot_chat</exec_depend>
+  <exec_depend>deskbot_attention</exec_depend>
+  <exec_depend>deskbot_voice</exec_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

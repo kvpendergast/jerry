@@ -1,0 +1,8 @@
+string label
+---
+bool found
+float64 pan
+float64 tilt
+string message
+---
+string state
