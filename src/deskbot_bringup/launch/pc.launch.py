@@ -25,6 +25,16 @@ def generate_launch_description():
         default_value='false',
         description='Start deskbot_voice voice_node (WebSocket audio on port 8765) when true.',
     )
+    model_arg = DeclareLaunchArgument(
+        'model',
+        default_value='',
+        description='PydanticAI model string. Empty keeps DESKBOT_MODEL or xai:grok-4.3.',
+    )
+    base_url_arg = DeclareLaunchArgument(
+        'base_url',
+        default_value='',
+        description='Optional OpenAI-compatible or Ollama base URL.',
+    )
     face = Node(
         package='deskbot_face',
         executable='face_node',
@@ -39,6 +49,10 @@ def generate_launch_description():
         package='deskbot_chat',
         executable='brain_node',
         output='screen',
+        parameters=[{
+            'model': LaunchConfiguration('model'),
+            'base_url': LaunchConfiguration('base_url'),
+        }],
     )
     # Off unless the launch is given attention:=true. gaze publishes /pan_cmd.
     gaze = Node(
@@ -61,4 +75,5 @@ def generate_launch_description():
         condition=IfCondition(LaunchConfiguration('voice')),
     )
     return LaunchDescription([
-        attention_arg, voice_arg, face, memory, brain, gaze, attention, voice])
+        attention_arg, voice_arg, model_arg, base_url_arg,
+        face, memory, brain, gaze, attention, voice])
