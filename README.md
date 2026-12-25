@@ -1,0 +1,185 @@
+# Deskbot
+
+ROS 2 Jazzy workspace for a desk robot with a camera on a pan-tilt head.
+The PC-side graph is split so each node owns one job:
+
+- `deskbot_face` detects faces.
+- `deskbot_memory` tracks people and stores names.
+- `deskbot_chat` talks, using a PydanticAI brain.
+- `deskbot_attention` owns look targets, search, and attention states.
+- `deskbot_attention` `gaze_node` owns pan/tilt motion. Gaze clamps the head.
+- `deskbot_voice` is an optional speech bridge.
+
+The brain only picks targets. It publishes `/attention_request` and later
+speaks the `/attention_status` outcome. `remember_person` still asks before
+saving a face.
+
+## Requirements
+
+- Ubuntu 24.04
+- ROS 2 Jazzy
+- Python 3.12
+
+## Install
+
+```bash
+cd ~/projects/ros2_ws   # or this clone
+python3 -m venv --system-site-packages .venv
+source .venv/bin/activate
+pip install -r src/deskbot_chat/requirements.txt
+source /opt/ros/jazzy/setup.bash
+colcon build
+source install/setup.bash
+```
+
+`src/deskbot_chat/requirements.txt` installs `pydantic-ai-slim[xai]`, which is
+enough for the default Grok brain. Install another extra only when you switch
+providers:
+
+```bash
+pip install "pydantic-ai-slim[openai]"       # OpenAI, Ollama, OpenAI-compatible
+pip install "pydantic-ai-slim[anthropic]"    # Anthropic
+pip install "pydantic-ai-slim[google]"       # Gemini
+pip install "pydantic-ai-slim[openrouter]"   # OpenRouter
+```
+
+You can combine extras:
+
+```bash
+pip install "pydantic-ai-slim[xai,openai,anthropic,google,openrouter]"
+```
+
+Face detection still uses the existing InsightFace venv notes in
+`src/deskbot_face/requirements.txt`.
+
+## Configure the brain
+
+Copy `.env.example` to `.env`, fill in the key for the provider you use, and
+export it. `.env` is gitignored. `brain_node` reads the process environment
+and never logs a key.
+
+```bash
+cp .env.example .env
+# edit .env, then:
+set -a
+source .env
+set +a
+```
+
+The model is one string. Set it with any of:
+
+- environment variable `DESKBOT_MODEL`
+- ROS parameter `model`
+- launch argument `model:=...`
+
+A bare Grok id such as `grok-4.3` still selects xAI, so existing
+`XAI_API_KEY` setups keep working.
+
+### xAI / Grok (default)
+
+```bash
+pip install "pydantic-ai-slim[xai]"
+export XAI_API_KEY=your-xai-key
+export DESKBOT_MODEL=xai:grok-4.3
+```
+
+### OpenAI
+
+```bash
+pip install "pydantic-ai-slim[openai]"
+export OPENAI_API_KEY=your-openai-key
+export DESKBOT_MODEL=openai:gpt-4.1
+```
+
+### Anthropic
+
+```bash
+pip install "pydantic-ai-slim[anthropic]"
+export ANTHROPIC_API_KEY=your-anthropic-key
+export DESKBOT_MODEL=anthropic:claude-sonnet-4-5
+```
+
+### Google Gemini
+
+```bash
+pip install "pydantic-ai-slim[google]"
+export GOOGLE_API_KEY=your-google-key
+export DESKBOT_MODEL=google:gemini-2.5-flash
+```
+
+`google-gla:gemini-2.5-flash` is accepted and rewritten to `google:...`.
+`GEMINI_API_KEY` is also accepted.
+
+### OpenRouter
+
+```bash
+pip install "pydantic-ai-slim[openrouter]"
+export OPENROUTER_API_KEY=your-openrouter-key
+export DESKBOT_MODEL=openrouter:openai/gpt-4.1
+```
+
+### Local Ollama
+
+```bash
+pip install "pydantic-ai-slim[openai]"
+export DESKBOT_MODEL=ollama:llama3.2
+export OLLAMA_BASE_URL=http://localhost:11434/v1
+```
+
+Ollama does not need a key for a local server. Override the URL with
+`OLLAMA_BASE_URL`, `DESKBOT_LLM_BASE_URL`, or the `base_url` ROS parameter.
+
+### Other OpenAI-compatible endpoints
+
+```bash
+pip install "pydantic-ai-slim[openai]"
+export DESKBOT_MODEL=openai-compatible:local-model
+export DESKBOT_LLM_BASE_URL=http://localhost:8000/v1
+export DESKBOT_LLM_API_KEY=optional-local-key
+```
+
+`openai:local-model` plus `DESKBOT_LLM_BASE_URL` or `OPENAI_BASE_URL` uses the
+same compatible path.
+
+## Run
+
+```bash
+source .venv/bin/activate
+source /opt/ros/jazzy/setup.bash
+source install/setup.bash
+ros2 launch deskbot_bringup pc.launch.py
+```
+
+Text chat without the camera stack:
+
+```bash
+ros2 run deskbot_memory memory_node
+ros2 run deskbot_chat brain_node
+ros2 run deskbot_chat terminal_node
+```
+
+Switch models at launch:
+
+```bash
+ros2 launch deskbot_bringup pc.launch.py model:=openai:gpt-4.1
+ros2 run deskbot_chat brain_node --ros-args -p model:=ollama:llama3.2
+```
+
+`brain_node` listens on `/text_in` and publishes `/text_out`. Token or
+sentence streaming into TTS can use `DeskbotLlm.stream_turn()` later without
+changing the tool or attention boundaries.
+
+## Tests
+
+Unit tests use PydanticAI `TestModel` and `FunctionModel`. They do not need
+API keys.
+
+```bash
+source .venv/bin/activate
+source /opt/ros/jazzy/setup.bash
+source install/setup.bash
+# colcon test uses the system pytest. Keep the venv packages visible:
+export PYTHONPATH="$VIRTUAL_ENV/lib/python3.12/site-packages:${PYTHONPATH}"
+colcon test --packages-select deskbot_chat deskbot_memory
+colcon test-result --verbose
+```

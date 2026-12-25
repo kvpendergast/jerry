@@ -1,12 +1,13 @@
-"""Chat brain. Calls Grok through the same xAI endpoint as deskbot_sim.
+"""Chat brain. Picks a PydanticAI model from config and runs Deskbot tools.
 
-The sim brain posts JSON to https://api.x.ai/v1/chat/completions with urllib
-and the XAI_API_KEY already in the process environment. This node does that
-too. The shell loads the key from ~/.bashrc. This file does not read .env
-and never logs the key. The ROS parameter `model` defaults to grok-4.3.
+The default model is xAI/Grok (`xai:grok-4.3`, or the bare ROS param
+`grok-4.3`). Other providers use a `provider:model` string such as
+`openai:...`, `anthropic:...`, `google:...`, `openrouter:...`, or
+`ollama:...`. The shell loads API keys from the environment. This file
+does not read .env and never logs a key.
 
 Text from /text_in and camera events from /person_events share one worker
-queue, so they stay in order. The HTTP call and the memory service calls
+queue, so they stay in order. The model call and the memory service calls
 run on that worker. Subscriptions only enqueue, the way a Node handler
 hands work off so the event loop stays free.
 
@@ -16,15 +17,12 @@ publish /attention_request and return. The outcome is read later from
 /attention_status and spoken once for that request.
 """
 
-import json
-import os
 import queue
 import threading
 import time
-import urllib.error
-import urllib.request
 
 import rclpy
+from pydantic_ai import Tool
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
@@ -32,13 +30,18 @@ from deskbot_interfaces.msg import AttentionRequest, PersonEvent, TrackedPersonA
 from deskbot_interfaces.srv import BindName, ListPeople
 from std_msgs.msg import String
 
-API_URL = 'https://api.x.ai/v1/chat/completions'
-HTTP_TIMEOUT = 30
+from deskbot_chat.llm import MAX_TURNS, DeskbotLlm
+from deskbot_chat.llm_config import (
+    default_base_url_from_env,
+    default_model_from_env,
+    missing_credentials_message,
+    redact_secrets,
+    resolve_config,
+)
+
 SERVICE_TIMEOUT = 2.0
-MAX_TOOL_ROUNDS = 5
 # One turn starts at a user message (speech or a camera event) and includes
 # the assistant reply plus any tool call and its result. Keep the latest 20.
-MAX_TURNS = 20
 DEFAULT_SYSTEM_PROMPT = (
     'You are Deskbot, a small desk robot with a camera on a pan-tilt head. '
     "You're chatting through a text terminal for now. "
@@ -61,7 +64,6 @@ DEFAULT_SYSTEM_PROMPT = (
     'focus_on(name): Turn to look for a person you already know. '
     'stop_focus(): Stop looking for a person.'
 )
-MISSING_KEY = "Brain is running but XAI_API_KEY is not set, so I can't answer."
 UNREACHABLE = "Sorry, I couldn't reach my brain just now"
 TOOLS = [
     {
@@ -136,14 +138,16 @@ class BrainNode(Node):
     def __init__(self) -> None:
         # A Node is one process on the ROS graph, like one Node.js process.
         super().__init__('brain_node')
-        # grok-4.3: same default as deskbot_sim's brain.
-        self.declare_parameter('model', 'grok-4.3')
+        # Default xai:grok-4.3. Bare grok-4.3 still maps to xAI.
+        self.declare_parameter('model', default_model_from_env())
+        self.declare_parameter('base_url', default_base_url_from_env())
         self.declare_parameter('system_prompt', DEFAULT_SYSTEM_PROMPT)
         self.model = self.get_parameter('model').get_parameter_value().string_value
+        self.base_url = self.get_parameter('base_url').get_parameter_value().string_value
         self.system_prompt = (
             self.get_parameter('system_prompt').get_parameter_value().string_value)
-        # The key is whatever the shell already exported. Do not log it.
-        self.api_key = os.environ.get('XAI_API_KEY', '').strip()
+        self.llm_config = resolve_config(self.model, self.base_url)
+        self.model = self.llm_config.model_id
         # Depth 10 is the default queue size.
         self.create_subscription(String, '/text_in', self.on_text_in, 10)
         self.create_subscription(PersonEvent, '/person_events', self.on_person_event, 10)
@@ -177,14 +181,55 @@ class BrainNode(Node):
         self._confirm_track = None
         self._rejected_tracks: set[str] = set()
         self._pending = queue.Queue()
-        self._history: list[dict] = []
-        if not self.api_key:
+        self._history: list = []
+        self.llm = DeskbotLlm(
+            config=self.llm_config,
+            instructions=self.system_prompt,
+            tools=self._agent_tools(),
+            deps=self,
+        )
+        if not self.llm.ready:
             self.get_logger().error(
-                'XAI_API_KEY is not set. Brain will stay up and reply that it cannot answer.')
+                redact_secrets(self.llm.not_ready_reason)
+                or missing_credentials_message(self.llm_config))
+            self.get_logger().error(
+                'Brain will stay up and reply that it cannot answer.')
         else:
-            self.get_logger().info(f'brain using Grok model {self.model}')
-        self._worker = threading.Thread(target=self._worker_loop, name='grok', daemon=True)
+            self.get_logger().info(f'brain using model {self.model}')
+        self._worker = threading.Thread(target=self._worker_loop, name='llm', daemon=True)
         self._worker.start()
+
+    def use_model(self, model) -> None:
+        """Replace the live model. Unit tests pass TestModel or FunctionModel."""
+        self.llm.use_model(model)
+
+    def _agent_tools(self) -> list:
+        tools = []
+        for spec in TOOLS:
+            function = spec['function']
+            name = function['name']
+            tools.append(Tool(
+                getattr(self, f'_tool_{name}'),
+                takes_ctx=False,
+                name=name,
+                description=function['description'],
+            ))
+        return tools
+
+    def _tool_bind_name(self, track_id: str, name: str) -> dict:
+        return self._run_tool('bind_name', {'track_id': track_id, 'name': name})
+
+    def _tool_remember_person(self, name: str) -> dict:
+        return self._run_tool('remember_person', {'name': name})
+
+    def _tool_find_new_person(self) -> dict:
+        return self._run_tool('find_new_person', {})
+
+    def _tool_focus_on(self, name: str) -> dict:
+        return self._run_tool('focus_on', {'name': name})
+
+    def _tool_stop_focus(self) -> dict:
+        return self._run_tool('stop_focus', {})
 
     def on_text_in(self, msg: String) -> None:
         text = msg.data
@@ -220,94 +265,20 @@ class BrainNode(Node):
         return self._speak(text)
 
     def _speak(self, text: str) -> str:
-        start = len(self._history)
-        self._history.append({'role': 'user', 'content': text})
+        start_history = list(self._history)
         try:
-            content = self._complete_turn()
+            content, self._history = self.llm.complete_turn(text, self._history)
         except Exception:
-            del self._history[start:]
+            self._history = start_history
             raise
-        self._trim_history()
         return content
 
     def _remember_only(self, text: str) -> None:
-        self._history.append({'role': 'user', 'content': text})
-        self._trim_history()
+        self._history = self.llm.remember_user(text, self._history)
 
-    def _complete_turn(self) -> str:
-        # messages shares the history dicts, then grows with this turn's tool calls.
-        messages = [{'role': 'system', 'content': self.system_prompt}, *self._history]
-        for _ in range(MAX_TOOL_ROUNDS):
-            message = self._complete(messages)
-            tool_calls = message.get('tool_calls') or []
-            content = (message.get('content') or '').strip()
-            if not tool_calls:
-                if content:
-                    self._history.append({'role': 'assistant', 'content': content})
-                return content
-            assistant = {
-                'role': 'assistant',
-                'content': message.get('content') or '',
-                'tool_calls': tool_calls,
-            }
-            self._history.append(assistant)
-            messages.append(assistant)
-            said = []
-            for call in tool_calls:
-                name = call.get('function', {}).get('name', '')
-                raw_args = call.get('function', {}).get('arguments') or '{}'
-                try:
-                    args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-                except json.JSONDecodeError:
-                    args = {}
-                result = self._run_tool(name, args if isinstance(args, dict) else {})
-                if isinstance(result, dict) and result.get('say'):
-                    said.append(str(result['say']))
-                tool_msg = {
-                    'role': 'tool',
-                    'tool_call_id': call.get('id', name),
-                    'content': json.dumps(result),
-                }
-                self._history.append(tool_msg)
-                messages.append(tool_msg)
-            if said:
-                # These tools already chose the sentence. Don't wait on another
-                # model round, and don't wait on the search to finish.
-                content = said[-1]
-                self._history.append({'role': 'assistant', 'content': content})
-                return content
-        limit = 'I hit the tool-call limit before I could finish.'
-        self._history.append({'role': 'assistant', 'content': limit})
-        return limit
-
-    def _complete(self, messages: list) -> dict:
-        body = json.dumps({
-            'model': self.model,
-            'messages': messages,
-            'tools': TOOLS,
-            'temperature': 0.2,
-        }).encode('utf-8')
-        request = urllib.request.Request(
-            API_URL,
-            data=body,
-            headers={
-                'Authorization': f'Bearer {self.api_key}',
-                'Content-Type': 'application/json',
-            },
-            method='POST',
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT) as response:
-                payload = json.loads(response.read().decode('utf-8'))
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode('utf-8', errors='replace')[:300]
-            raise RuntimeError(f'Grok HTTP {exc.code}: {detail}') from exc
-        except urllib.error.URLError as exc:
-            raise RuntimeError(f'Grok request failed: {exc.reason}') from exc
-        choices = payload.get('choices') or []
-        if not choices:
-            raise RuntimeError(f'Grok returned no choices: {payload}')
-        return choices[0].get('message') or {}
+    def _trim_history(self) -> None:
+        from deskbot_chat.llm import trim_history
+        self._history = trim_history(self._history, MAX_TURNS)
 
     def _on_people(self, msg: TrackedPersonArray) -> None:
         # Keep the newest frame. An older stamp is a picture we already passed.
@@ -637,21 +608,6 @@ class BrainNode(Node):
         self._attention_pub.publish(request)
         return "Okay, I'll stop looking."
 
-    def _trim_history(self) -> None:
-        turns = []
-        current = []
-        for message in self._history:
-            if message.get('role') == 'user' and current:
-                turns.append(current)
-                current = [message]
-            else:
-                current.append(message)
-        if current:
-            turns.append(current)
-        if len(turns) > MAX_TURNS:
-            turns = turns[-MAX_TURNS:]
-        self._history = [message for turn in turns for message in turn]
-
     def _worker_loop(self) -> None:
         while rclpy.ok():
             try:
@@ -661,27 +617,28 @@ class BrainNode(Node):
             try:
                 reply = self._dispatch(item)
             except Exception as exc:  # noqa: BLE001 — any failure becomes a spoken reply
-                self.get_logger().error(f'Grok request failed: {exc}')
+                self.get_logger().error(f'LLM request failed: {redact_secrets(str(exc))}')
                 reply = UNREACHABLE
             if reply:
                 self._publish(reply)
 
     def _dispatch(self, item) -> str:
         kind = item[0]
+        missing = self.llm.not_ready_reason or missing_credentials_message(self.llm_config)
         if kind == 'text':
             answer = self._confirmation_answer(item[1])
             if answer is not None:
                 return self.answer_pending(answer)
-            if not self.api_key:
-                return MISSING_KEY
+            if not self.llm.ready:
+                return missing
             return self.make_reply(item[1])
         line, calls_model = item[1], item[2]
         if not calls_model:
             self._remember_only(line)
             return ''
-        if not self.api_key:
+        if not self.llm.ready:
             self._remember_only(line)
-            return MISSING_KEY
+            return missing
         return self._speak(line)
 
     def _publish(self, text: str) -> None:
