@@ -10,6 +10,7 @@
   <depend>rclpy</depend>
   <depend>std_msgs</depend>
   <depend>deskbot_interfaces</depend>
+  <exec_depend>deskbot_voice</exec_depend>
 
   <test_depend>python3-pytest</test_depend>
   <test_depend>deskbot_memory</test_depend>

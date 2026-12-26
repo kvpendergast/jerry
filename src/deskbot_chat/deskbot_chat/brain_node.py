@@ -11,6 +11,11 @@ queue, so they stay in order. The model call and the memory service calls
 run on that worker. Subscriptions only enqueue, the way a Node handler
 hands work off so the event loop stays free.
 
+A /voice/turn_in JSON envelope published just before /text_in carries a
+turn id. The same id comes back on /voice/turn_out just before /text_out,
+with the brain's timestamps. /text_in and /text_out stay plain text.
+A line typed on the terminal has no envelope, so its id is left empty.
+
 remember_person, find_new_person, focus_on, and stop_focus are tools on
 that same path. focus_on, find_new_person, and a remember_person search
 publish /attention_request and return. The outcome is read later from
@@ -31,6 +36,31 @@ from deskbot_interfaces.srv import BindName, ListPeople
 from std_msgs.msg import String
 
 from deskbot_chat.llm import MAX_TURNS, DeskbotLlm
+
+try:
+    from deskbot_voice.latency import (
+        TURN_IN_TOPIC,
+        TURN_OUT_TOPIC,
+        TurnMatcher,
+        encode_turn_out,
+    )
+except ImportError:  # source checkout, before this package is installed
+    import sys
+    from pathlib import Path
+    _voice_src = Path(__file__).resolve().parents[2] / 'deskbot_voice'
+    if _voice_src.is_dir():
+        _voice_path = str(_voice_src)
+        if _voice_path not in sys.path:
+            sys.path.insert(0, _voice_path)
+        import deskbot_voice
+        if _voice_path not in deskbot_voice.__path__:
+            deskbot_voice.__path__.append(_voice_path)
+    from deskbot_voice.latency import (
+        TURN_IN_TOPIC,
+        TURN_OUT_TOPIC,
+        TurnMatcher,
+        encode_turn_out,
+    )
 from deskbot_chat.llm_config import (
     default_base_url_from_env,
     default_model_from_env,
@@ -142,16 +172,24 @@ class BrainNode(Node):
         self.declare_parameter('model', default_model_from_env())
         self.declare_parameter('base_url', default_base_url_from_env())
         self.declare_parameter('system_prompt', DEFAULT_SYSTEM_PROMPT)
+        self.declare_parameter('latency_logging', True)
         self.model = self.get_parameter('model').get_parameter_value().string_value
         self.base_url = self.get_parameter('base_url').get_parameter_value().string_value
         self.system_prompt = (
             self.get_parameter('system_prompt').get_parameter_value().string_value)
+        self._latency_logging = bool(self.get_parameter('latency_logging').value)
         self.llm_config = resolve_config(self.model, self.base_url)
         self.model = self.llm_config.model_id
         # Depth 10 is the default queue size.
         self.create_subscription(String, '/text_in', self.on_text_in, 10)
         self.create_subscription(PersonEvent, '/person_events', self.on_person_event, 10)
         self._reply_pub = self.create_publisher(String, '/text_out', 10)
+        self._turns = None
+        self._turn_out_pub = None
+        if self._latency_logging:
+            self._turns = TurnMatcher()
+            self.create_subscription(String, TURN_IN_TOPIC, self.on_turn_in, 10)
+            self._turn_out_pub = self.create_publisher(String, TURN_OUT_TOPIC, 10)
         self._attention_pub = self.create_publisher(AttentionRequest, '/attention_request', 10)
         # The service response has to arrive while the worker is blocked in
         # call_async. A reentrant group lets that callback run on the executor.
@@ -182,6 +220,8 @@ class BrainNode(Node):
         self._rejected_tracks: set[str] = set()
         self._pending = queue.Queue()
         self._history: list = []
+        # Worker-only. Set for the text item currently in _dispatch.
+        self._llm_marks = None
         self.llm = DeskbotLlm(
             config=self.llm_config,
             instructions=self.system_prompt,
@@ -231,6 +271,10 @@ class BrainNode(Node):
     def _tool_stop_focus(self) -> dict:
         return self._run_tool('stop_focus', {})
 
+    def on_turn_in(self, msg: String) -> None:
+        if self._turns is not None:
+            self._turns.note_turn_in(msg.data)
+
     def on_text_in(self, msg: String) -> None:
         text = msg.data
         self.get_logger().info(f'Received: {text}')
@@ -265,6 +309,9 @@ class BrainNode(Node):
         return self._speak(text)
 
     def _speak(self, text: str) -> str:
+        marks = self._llm_marks
+        if isinstance(marks, dict) and 'llm_start' not in marks:
+            marks['llm_start'] = time.time()
         start_history = list(self._history)
         try:
             content, self._history = self.llm.complete_turn(text, self._history)
@@ -614,13 +661,30 @@ class BrainNode(Node):
                 item = self._pending.get(timeout=0.2)
             except queue.Empty:
                 continue
+            turn_id = ''
+            timing = None
+            if self._latency_logging and item[0] == 'text':
+                # The envelope is usually already queued. If it arrives while
+                # the model runs, take_for_text is tried again before publish.
+                turn_id = self._turns.take_for_text(item[1]) if self._turns else ''
+                timing = {'brain_received': time.time()}
+                self._llm_marks = {}
             try:
                 reply = self._dispatch(item)
             except Exception as exc:  # noqa: BLE001 — any failure becomes a spoken reply
                 self.get_logger().error(f'LLM request failed: {redact_secrets(str(exc))}')
                 reply = UNREACHABLE
+            finally:
+                if timing is not None:
+                    timing.update(self._llm_marks or {})
+                    if not turn_id and self._turns is not None:
+                        turn_id = self._turns.take_for_text(item[1])
+                    # Non-streaming calls cannot see the first token.
+                    # llm_first_token is left unset and the summary prints n/a.
+                    timing['llm_done'] = time.time()
+                self._llm_marks = None
             if reply:
-                self._publish(reply)
+                self._publish(reply, turn_id, timing)
 
     def _dispatch(self, item) -> str:
         kind = item[0]
@@ -641,7 +705,12 @@ class BrainNode(Node):
             return missing
         return self._speak(line)
 
-    def _publish(self, text: str) -> None:
+    def _publish(self, text: str, turn_id: str = '', timing: dict | None = None) -> None:
+        # Envelope first. /text_out stays the plain reply for terminal_node.
+        if self._turn_out_pub is not None:
+            envelope = String()
+            envelope.data = encode_turn_out(turn_id or '', text, timing)
+            self._turn_out_pub.publish(envelope)
         reply = String()
         reply.data = text
         self._reply_pub.publish(reply)

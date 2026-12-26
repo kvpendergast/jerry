@@ -165,9 +165,22 @@ ros2 launch deskbot_bringup pc.launch.py model:=openai:gpt-4.1
 ros2 run deskbot_chat brain_node --ros-args -p model:=ollama:llama3.2
 ```
 
-`brain_node` listens on `/text_in` and publishes `/text_out`. Token or
-sentence streaming into TTS can use `DeskbotLlm.stream_turn()` later without
-changing the tool or attention boundaries.
+`brain_node` listens on `/text_in` and publishes `/text_out`. Both stay plain
+text, so `terminal_node` is unchanged. A voice turn also publishes
+`/voice/turn_in` (`{"turn_id", "text"}`) immediately before `/text_in`, and
+`/voice/turn_out` (`{"turn_id", "text", "timing"}`) immediately before
+`/text_out`. `voice_node` logs one `[latency]` line per turn and publishes
+the same numbers as JSON on `/voice/latency`.
+
+`voice_node` parameters: `latency_logging` (true), `latency_topic`
+(`/voice/latency`), `turn_in_topic` (`/voice/turn_in`), `turn_out_topic`
+(`/voice/turn_out`). `brain_node` parameter: `latency_logging` (true). Text
+typed on the terminal has no turn id. The summary leaves `llm_first_token`
+as `n/a` until a later streaming change can see the first token, and leaves
+room for an end-of-turn reason.
+
+Token or sentence streaming into TTS can use `DeskbotLlm.stream_turn()` later
+without changing the tool or attention boundaries.
 
 ## Tests
 

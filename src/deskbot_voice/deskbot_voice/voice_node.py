@@ -5,8 +5,11 @@ Runs the same WebSocket audio protocol as the Mac/Pi audio client
 (16 kHz mono int16 PCM in 512-sample / 1024-byte binary frames in,
 complete WAV bytes out) and connects it to the brain:
 
-    mic -> WebSocket -> Silero VAD -> faster-whisper -> /text_in (brain)
-    brain -> /text_out -> Piper TTS -> WAV -> WebSocket -> speaker
+    mic -> WebSocket -> Silero VAD -> faster-whisper -> /voice/turn_in + /text_in
+    brain -> /voice/turn_out + /text_out -> Piper TTS -> WAV -> WebSocket
+
+/text_in and /text_out stay plain text. One [latency] line per turn is also
+published as JSON on /voice/latency.
 """
 import asyncio
 import collections
@@ -15,7 +18,17 @@ import io
 import os
 import sys
 import threading
+import time
 import wave
+
+from deskbot_voice.latency import (
+    ReplyJobs,
+    VoiceTurnLog,
+    encode_latency,
+    encode_turn_in,
+    format_summary,
+    new_turn_id,
+)
 
 VENV_SITE = os.path.expanduser(
     '~/projects/ros2_ws/.venv/lib/python3.12/site-packages')
@@ -149,6 +162,10 @@ def main(args=None) -> None:
             self.declare_parameter('vad_threshold', 0.5)
             self.declare_parameter('text_in_topic', '/text_in')
             self.declare_parameter('text_out_topic', '/text_out')
+            self.declare_parameter('latency_logging', True)
+            self.declare_parameter('latency_topic', '/voice/latency')
+            self.declare_parameter('turn_in_topic', '/voice/turn_in')
+            self.declare_parameter('turn_out_topic', '/voice/turn_out')
 
             self.host = self.get_parameter('host').value
             self.port = int(self.get_parameter('port').value)
@@ -157,6 +174,10 @@ def main(args=None) -> None:
             self.vad_threshold = float(self.get_parameter('vad_threshold').value)
             text_in = self.get_parameter('text_in_topic').value
             text_out = self.get_parameter('text_out_topic').value
+            self._latency_logging = bool(self.get_parameter('latency_logging').value)
+            latency_topic = self.get_parameter('latency_topic').value
+            turn_in_topic = self.get_parameter('turn_in_topic').value
+            turn_out_topic = self.get_parameter('turn_out_topic').value
 
             self.get_logger().info('Loading Silero VAD (ONNX)...')
             self._vad_lock = threading.Lock()
@@ -182,6 +203,13 @@ def main(args=None) -> None:
             self.create_subscription(String, text_out, self._on_text_out, 10)
             self._text_in_topic = text_in
             self._text_out_topic = text_out
+            self._replies = ReplyJobs()
+            self._turn_in_pub = None
+            self._latency_pub = None
+            if self._latency_logging:
+                self._turn_in_pub = self.create_publisher(String, turn_in_topic, 10)
+                self._latency_pub = self.create_publisher(String, latency_topic, 10)
+                self.create_subscription(String, turn_out_topic, self._on_turn_out, 10)
 
             self._audio_clients = set()
             self._loop = None
@@ -191,6 +219,13 @@ def main(args=None) -> None:
             self._loop_ready.wait(timeout=10)
 
         # ---------- ROS side ----------
+        def _on_turn_out(self, msg: String) -> None:
+            # Brain replies that are not a voice turn (attention, terminal)
+            # carry an empty or unknown id. ReplyJobs ignores those.
+            done = self._replies.on_envelope(msg.data)
+            if done is not None:
+                self._emit_latency(done)
+
         def _on_text_out(self, msg: String) -> None:
             text = msg.data.strip()
             if not text:
@@ -199,7 +234,17 @@ def main(args=None) -> None:
                 f'Received from brain on {self._text_out_topic}: {text}')
             if self._loop is None:
                 return
-            asyncio.run_coroutine_threadsafe(self._speak(text), self._loop)
+            job = None
+            if self._latency_logging:
+                job = self._replies.on_reply(text, time.time())
+            asyncio.run_coroutine_threadsafe(self._speak(text, job), self._loop)
+
+        def _publish_turn_in(self, turn_id: str, text: str) -> None:
+            if self._turn_in_pub is None:
+                return
+            out = String()
+            out.data = encode_turn_in(turn_id, text)
+            self._turn_in_pub.publish(out)
 
         def _publish_text_in(self, text: str) -> None:
             out = String()
@@ -208,32 +253,61 @@ def main(args=None) -> None:
             self.get_logger().info(
                 f'Published to brain on {self._text_in_topic}: {text}')
 
+        def _emit_latency(self, turn: VoiceTurnLog) -> None:
+            if not self._latency_logging:
+                return
+            line = format_summary(turn)
+            self.get_logger().info(line)
+            if self._latency_pub is None:
+                return
+            out = String()
+            out.data = encode_latency(turn)
+            self._latency_pub.publish(out)
+
         # ---------- audio side ----------
         def _transcribe(self, clip) -> str:
             segments, _ = self.whisper.transcribe(
                 clip, language='en', beam_size=1)
             return ' '.join(seg.text.strip() for seg in segments).strip()
 
-        async def _speak(self, text: str) -> None:
+        async def _speak(self, text: str, job=None) -> None:
             try:
                 wav_bytes = await asyncio.to_thread(
                     voice_to_wav_bytes, self.voice, text)
             except Exception as exc:  # noqa: BLE001
                 self.get_logger().error(f'TTS failed: {exc}')
+                done = self._replies.finish_audio(job, {})
+                if done is not None:
+                    self._emit_latency(done)
                 return
+            tts_done = time.time()
             clients = list(self._audio_clients)
+            audio_stamps = {'tts_done': tts_done}
             if not clients:
                 self.get_logger().warning(
                     'No audio client connected; reply not spoken')
+                done = self._replies.finish_audio(job, audio_stamps)
+                if done is not None:
+                    self._emit_latency(done)
                 return
+            sent = False
             for ws in clients:
                 try:
                     await ws.send(wav_bytes)
                 except Exception as exc:  # noqa: BLE001
                     self.get_logger().warning(f'Send to audio client failed: {exc}')
+                    continue
+                if not sent:
+                    audio_stamps['first_audio_sent'] = time.time()
+                    sent = True
+            if sent:
+                audio_stamps['turn_complete'] = time.time()
             self.get_logger().info(
                 f'Sent spoken reply ({len(wav_bytes)} WAV bytes) to '
                 f'{len(clients)} audio client(s)')
+            done = self._replies.finish_audio(job, audio_stamps)
+            if done is not None:
+                self._emit_latency(done)
 
         async def _handle_client(self, ws) -> None:
             peer = getattr(ws, 'remote_address', None)
@@ -242,6 +316,8 @@ def main(args=None) -> None:
             # Each connection gets its own VAD instance and segmenter.
             vad = self._load_vad(onnx=True)
             seg = UtteranceSegmenter(vad_threshold=self.vad_threshold)
+            # Arrival time of the last chunk that still counted as speech.
+            last_voice_at = None
             try:
                 async for message in ws:
                     if (not isinstance(message, (bytes, bytearray))
@@ -249,20 +325,42 @@ def main(args=None) -> None:
                         continue
                     audio_f32 = (np.frombuffer(message, dtype=np.int16)
                                  .astype(np.float32) / 32768.0)
+                    now = time.time()
                     with self._vad_lock:
                         prob = vad(torch.from_numpy(audio_f32.copy()),
                                    SAMPLE_RATE).item()
+                    was_in_speech = seg.in_speech
                     clip, event = seg.feed(audio_f32, prob)
+                    if event == 'start' or (
+                            was_in_speech and prob >= seg.silence_threshold):
+                        last_voice_at = now
                     if event == 'start':
                         self.get_logger().info('Speech started, listening...')
                     elif event == 'end':
                         vad.reset_states()
+                        timing = None
+                        if self._latency_logging:
+                            timing = VoiceTurnLog(new_turn_id())
+                            timing.mark(
+                                'last_voice',
+                                now if last_voice_at is None else last_voice_at)
+                            timing.mark('speech_end', now)
+                        last_voice_at = None
                         text = await asyncio.to_thread(self._transcribe, clip)
+                        if timing is not None:
+                            timing.mark('transcript_ready')
+                            timing.text = text or ''
                         if text:
                             self.get_logger().info(f'Heard: {text}')
+                            if timing is not None:
+                                self._replies.open_turn(timing)
+                                # Envelope first, then the plain transcript.
+                                self._publish_turn_in(timing.turn_id, text)
                             self._publish_text_in(text)
                         else:
                             self.get_logger().info('Heard speech but no words')
+                            if timing is not None:
+                                self._emit_latency(timing)
             except websockets.ConnectionClosed:
                 pass
             finally:

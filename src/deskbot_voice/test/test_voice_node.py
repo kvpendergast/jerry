@@ -17,6 +17,10 @@ def test_topics_match_brain_convention():
     src = inspect.getsource(voice_node)
     assert "'text_in_topic', '/text_in'" in src
     assert "'text_out_topic', '/text_out'" in src
+    assert "'latency_logging', True" in src
+    assert "'latency_topic', '/voice/latency'" in src
+    assert "'turn_in_topic', '/voice/turn_in'" in src
+    assert "'turn_out_topic', '/voice/turn_out'" in src
 
 
 def test_segmenter_ignores_silence():
