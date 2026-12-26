@@ -236,6 +236,78 @@ inference time in milliseconds when the model ran. The same fields are
 `end_reason`, `eot_probability`, and `eot_infer_ms` in the JSON on
 `/voice/latency`.
 
+### Barge-in
+
+While Jerry is speaking a reply, speech from the user stops playback and
+becomes the next utterance. `voice_node` parameter `barge_in` defaults to
+true. Set it false to ignore barge-ins and keep the old behavior:
+
+```bash
+ros2 run deskbot_voice voice_node --ros-args -p barge_in:=false
+```
+
+`barge_in_min_speech_ms` (200) is how long Silero has to hear speech during
+a reply before it counts. Frames are 32 ms, so the default trips on the
+frame that crosses 200 ms (seven frames, 224 ms). A shorter noise is
+ignored and is not sent to the brain. `barge_playback_tail_ms` (400) keeps
+the reply "still playing" for that long after the WAV bytes have been sent,
+so speech over the end of the audio still interrupts. `cancel_topic`
+(`/voice/cancel`) is how `voice_node` tells `brain_node` to stop.
+
+The brain cancels the in-flight model stream (`AgentRun.cancel()`) and does
+not read the rest of it. Sentences already published stay spoken. History
+stores those sentences, plus any tool call that had already finished, and
+drops the unspoken tail. If nothing was spoken, the user line stays and
+there is no assistant line. A non-streaming reply cannot be cut off
+mid-call; if a barge-in is already waiting when that call returns, the
+unspoken reply is dropped the same way. A tool that is already running
+finishes; its side effect stands. The next turn runs as usual. The
+interrupted turn does not publish a `[latency]` line, so its stamps cannot
+land on the next turn.
+
+Text frames on the audio WebSocket, beside the binary mic and WAV frames:
+
+| Direction | Message | Meaning |
+| --- | --- | --- |
+| server → client | `{"type": "reply_start"}` | before the first WAV of a reply |
+| server → client | `{"type": "reply_end"}` | after the last WAV of that reply has been sent |
+| server → client | `{"type": "stop"}` | barge-in accepted; stop playback and drop queued WAVs |
+| client → server | `{"type": "barge_in"}` | the client heard sustained speech over the reply |
+
+An old client ignores text frames, so these messages stay compatible. The
+server also treats the mic audio itself as a barge-in once Silero has heard
+`barge_in_min_speech_ms` of speech during the reply.
+
+The Mac client lives at `tools/deskbot_audio_client.py`. It is a standalone
+script (sounddevice, numpy, websockets) and still defaults to
+`ws://100.106.25.126:8765`.
+
+```bash
+python tools/deskbot_audio_client.py
+python tools/deskbot_audio_client.py --no-barge-in
+DESKBOT_BARGE_IN=0 python tools/deskbot_audio_client.py
+python tools/deskbot_audio_client.py --barge-threshold 0.12
+python tools/deskbot_audio_client.py --barge-threshold -18dB
+```
+
+Barge-in is on unless `--no-barge-in` is set or `DESKBOT_BARGE_IN` is
+`0`, `false`, `no`, or `off`. `--barge-threshold` (default `0.08`, or
+`DESKBOT_BARGE_THRESHOLD`) is a linear RMS, or a negative dBFS value.
+While Jerry is playing, and for a short tail after, quieter frames are not
+forwarded. The gate also tracks the mic level from just before playback and
+uses `echo floor * --barge-margin` (default 2.5) when that is higher than
+the threshold, so the threshold sits above the echo. `--barge-ms` (default
+192) consecutive loud frames are required. The frames that crossed it are
+forwarded, including a short pre-roll, and `{"type": "barge_in"}` is sent.
+
+`--no-barge-in` is the old half-duplex client: the mic is dropped while a
+WAV plays, then the queue is drained after 0.25 s.
+
+The Mac's built-in speakers and built-in mic can echo. If Jerry's own voice
+is loud enough to look like speech, the client will barge in on itself.
+Raise `--barge-threshold`, or turn barge-in off on both the client and
+`voice_node`.
+
 ## Tests
 
 Unit tests use PydanticAI `TestModel` and `FunctionModel`. They do not need
@@ -249,4 +321,6 @@ source install/setup.bash
 export PYTHONPATH="$VIRTUAL_ENV/lib/python3.12/site-packages:${PYTHONPATH}"
 colcon test --packages-select deskbot_chat deskbot_memory
 colcon test-result --verbose
+# The Mac client has no ROS dependency:
+python -m pytest -q tools/test_deskbot_audio_client.py
 ```

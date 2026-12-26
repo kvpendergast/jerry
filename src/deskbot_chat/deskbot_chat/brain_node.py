@@ -22,6 +22,12 @@ full reply. /text_out is still that full reply, once, at the end. Replies
 that are not generated as a stream (attention, a confirmation, an error)
 are one sentence plus end on the same topic, so they are still spoken.
 
+/voice/cancel ({"turn_id", "reply_id"}) asks the worker to stop the reply
+it is streaming. The model stream is cancelled when one is open. Sentences
+already published stay published. History keeps those sentences (and any
+tool call that already finished) and drops the rest. The next turn runs
+normally. A cancel that names a different turn is ignored.
+
 remember_person, find_new_person, focus_on, and stop_focus are tools on
 that same path. focus_on, find_new_person, and a remember_person search
 publish /attention_request and return. The outcome is read later from
@@ -41,15 +47,22 @@ from deskbot_interfaces.msg import AttentionRequest, PersonEvent, TrackedPersonA
 from deskbot_interfaces.srv import BindName, ListPeople
 from std_msgs.msg import String
 
-from deskbot_chat.llm import MAX_TURNS, DeskbotLlm, PartialReplyError
+from deskbot_chat.llm import (
+    MAX_TURNS,
+    DeskbotLlm,
+    PartialReplyError,
+    history_after_cancel,
+)
 from deskbot_chat.sentences import split_sentences
 
 try:
     from deskbot_voice.latency import (
+        CANCEL_TOPIC,
         REPLY_STREAM_TOPIC,
         TURN_IN_TOPIC,
         TURN_OUT_TOPIC,
         TurnMatcher,
+        decode_cancel,
         encode_reply_event,
         encode_turn_out,
         new_turn_id,
@@ -66,10 +79,12 @@ except ImportError:  # source checkout, before this package is installed
         if _voice_path not in deskbot_voice.__path__:
             deskbot_voice.__path__.append(_voice_path)
     from deskbot_voice.latency import (
+        CANCEL_TOPIC,
         REPLY_STREAM_TOPIC,
         TURN_IN_TOPIC,
         TURN_OUT_TOPIC,
         TurnMatcher,
+        decode_cancel,
         encode_reply_event,
         encode_turn_out,
         new_turn_id,
@@ -202,6 +217,7 @@ class BrainNode(Node):
         self._stream_pub = None
         if self._stream_replies:
             self._stream_pub = self.create_publisher(String, REPLY_STREAM_TOPIC, 20)
+        self.create_subscription(String, CANCEL_TOPIC, self.on_cancel, 10)
         self._turns = None
         self._turn_out_pub = None
         if self._latency_logging:
@@ -245,6 +261,11 @@ class BrainNode(Node):
         self._turn_lookup_text = ''
         # (reply_id, next seq) once a streamed reply has emitted sentences.
         self._stream_state = None
+        # The reply the worker is generating, and a cancel that arrived early.
+        self._cancel = threading.Event()
+        self._inflight_turn = ''
+        self._inflight_reply = ''
+        self._pending_cancel: tuple[str, str] | None = None
         self.llm = DeskbotLlm(
             config=self.llm_config,
             instructions=self.system_prompt,
@@ -298,6 +319,77 @@ class BrainNode(Node):
         if self._turns is not None:
             self._turns.note_turn_in(msg.data)
 
+    def on_cancel(self, msg: String) -> None:
+        payload = decode_cancel(msg.data)
+        if payload is None:
+            return
+        self.request_cancel(payload['turn_id'], payload['reply_id'])
+
+    def request_cancel(self, turn_id: str = '', reply_id: str = '') -> bool:
+        """Stop the in-flight reply when the ids match. True if it did."""
+        turn_id = turn_id or ''
+        reply_id = reply_id or ''
+        if not turn_id and not reply_id:
+            return False
+        with self._lock:
+            active_turn = self._inflight_turn
+            active_reply = self._inflight_reply
+            if not active_turn and not active_reply:
+                self._pending_cancel = (turn_id, reply_id)
+                return False
+            if not self._cancel_matches(turn_id, reply_id, active_turn, active_reply):
+                return False
+        self._cancel.set()
+        self.llm.cancel_active()
+        self.get_logger().info(
+            f'Cancelling reply {active_reply or "-"} turn {active_turn or turn_id or "-"}')
+        return True
+
+    @staticmethod
+    def _cancel_matches(turn_id: str, reply_id: str, active_turn: str, active_reply: str) -> bool:
+        if not active_turn and not active_reply:
+            return False
+        if reply_id and active_reply and reply_id != active_reply:
+            return False
+        if turn_id and active_turn and turn_id != active_turn:
+            return False
+        if reply_id and active_reply and reply_id == active_reply:
+            return True
+        if turn_id and active_turn and turn_id == active_turn:
+            return True
+        # The brain has not learned one of the ids yet, and nothing contradicted.
+        return bool(turn_id or reply_id)
+
+    def _arm_inflight(self, turn_id: str, reply_id: str) -> None:
+        with self._lock:
+            self._inflight_turn = turn_id or ''
+            self._inflight_reply = reply_id or ''
+            pending = self._pending_cancel
+            self._pending_cancel = None
+        if pending and self._cancel_matches(
+                pending[0], pending[1], self._inflight_turn, self._inflight_reply):
+            self._cancel.set()
+            self.llm.cancel_active()
+
+    def _refresh_inflight_turn(self) -> None:
+        found = self._lookup_turn_id()
+        if not found:
+            return
+        with self._lock:
+            self._inflight_turn = found
+            pending = self._pending_cancel
+        if pending and self._cancel_matches(
+                pending[0], pending[1], found, self._inflight_reply):
+            self._cancel.set()
+            self.llm.cancel_active()
+
+    def _disarm_inflight(self) -> None:
+        self._cancel.clear()
+        with self._lock:
+            self._inflight_turn = ''
+            self._inflight_reply = ''
+            self._pending_cancel = None
+
     def on_text_in(self, msg: String) -> None:
         text = msg.data
         self.get_logger().info(f'Received: {text}')
@@ -340,7 +432,11 @@ class BrainNode(Node):
             if self._stream_replies:
                 content, self._history = self._speak_stream(text)
             else:
+                self._arm_inflight(self._lookup_turn_id(), '')
                 content, self._history = self.llm.complete_turn(text, self._history)
+                if self._cancel.is_set():
+                    # The blocking call cannot be cut off. Nothing was spoken.
+                    content, self._history = history_after_cancel(start_history, text, [])
         except PartialReplyError:
             self._history = start_history
             raise
@@ -352,8 +448,14 @@ class BrainNode(Node):
     def _speak_stream(self, text: str) -> tuple[str, list]:
         reply_id = new_turn_id()
         seq = {'n': 0}
+        self._arm_inflight(self._lookup_turn_id(), reply_id)
 
         def on_sentence(sentence: str) -> None:
+            if self._cancel.is_set():
+                return
+            self._refresh_inflight_turn()
+            if self._cancel.is_set():
+                return
             timing = None
             if seq['n'] == 0 and isinstance(self._llm_marks, dict):
                 self._llm_marks['first_sentence'] = time.time()
@@ -364,10 +466,13 @@ class BrainNode(Node):
             self._stream_state = (reply_id, seq['n'])
 
         def on_text(_fragment: str) -> None:
+            if self._cancel.is_set():
+                return
             if isinstance(self._llm_marks, dict) and 'llm_first_token' not in self._llm_marks:
                 self._llm_marks['llm_first_token'] = time.time()
 
-        return self.llm.stream_turn(text, self._history, on_sentence, on_text)
+        return self.llm.stream_turn(
+            text, self._history, on_sentence, on_text, should_stop=self._cancel.is_set)
 
     def _lookup_turn_id(self) -> str:
         if self._turn_cache:
@@ -777,8 +882,11 @@ class BrainNode(Node):
                 self._llm_marks = None
                 self._turn_timing = None
                 self._turn_lookup_text = ''
-            if reply:
-                self._publish(reply, turn_id, timing, stream_state=stream_state)
+            try:
+                if reply:
+                    self._publish(reply, turn_id, timing, stream_state=stream_state)
+            finally:
+                self._disarm_inflight()
 
     def _dispatch(self, item) -> str:
         kind = item[0]

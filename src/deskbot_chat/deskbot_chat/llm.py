@@ -15,10 +15,12 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
 from collections.abc import Callable, Sequence
 from typing import Any
 
 from pydantic_ai import Agent, Tool
+from pydantic_ai.exceptions import RunCancelled
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -120,6 +122,46 @@ def _emit_block(text: str, on_sentence: Callable[[str], None]) -> None:
         on_sentence(sentence)
 
 
+def _has_tool_return(messages: Sequence[ModelMessage]) -> bool:
+    for message in messages:
+        for part in getattr(message, 'parts', ()):
+            if isinstance(part, ToolReturnPart):
+                return True
+    return False
+
+
+def history_after_cancel(
+    snapshot: Sequence[ModelMessage],
+    user_text: str,
+    spoken: Sequence[str],
+    run_messages: Sequence[ModelMessage] | None = None,
+) -> tuple[str, list[ModelMessage]]:
+    """History after a barge-in.
+
+    The assistant text is only the sentences that were published. A tool call
+    that already finished stays in the run's messages, with that spoken text
+    in place of any partial model response the cancel cut off. When nothing
+    was spoken and no tool finished, the user line is kept and there is no
+    assistant message.
+    """
+    spoken_text = ' '.join(part.strip() for part in spoken if part and part.strip()).strip()
+    if run_messages and _has_tool_return(run_messages):
+        history = list(run_messages)
+        if spoken_text:
+            if history and isinstance(history[-1], ModelResponse) and not any(
+                isinstance(part, ToolCallPart) for part in history[-1].parts
+            ):
+                history[-1] = assistant_text(spoken_text)
+            else:
+                history.append(assistant_text(spoken_text))
+        return spoken_text, trim_history(history)
+    history = list(snapshot)
+    history.append(user_request(user_text))
+    if spoken_text:
+        history.append(assistant_text(spoken_text))
+    return spoken_text, trim_history(history)
+
+
 def say_from_parts(parts: Sequence[Any]) -> str | None:
     said = []
     for part in parts:
@@ -179,6 +221,8 @@ class DeskbotLlm:
         self.deps = deps
         self._loop: asyncio.AbstractEventLoop | None = None
         self._model = model
+        self._run_lock = threading.Lock()
+        self._active_run: Any = None
         self.agent: Agent | None = None
         self.ready = False
         self.not_ready_reason = ''
@@ -228,12 +272,27 @@ class DeskbotLlm:
         """Run one non-streaming turn on the brain worker thread."""
         return self._run(self._complete_turn(text, history))
 
+    def cancel_active(self) -> None:
+        """Stop the model stream for the turn running on the worker, if any.
+
+        Safe from another thread. A no-op when nothing is streaming.
+        """
+        with self._run_lock:
+            run = self._active_run
+        if run is not None:
+            run.cancel()
+
+    def _set_active_run(self, run: Any) -> None:
+        with self._run_lock:
+            self._active_run = run
+
     def stream_turn(
         self,
         text: str,
         history: list[ModelMessage],
         on_sentence: Callable[[str], None],
         on_text: Callable[[str], None] | None = None,
+        should_stop: Callable[[], bool] | None = None,
     ) -> tuple[str, list[ModelMessage]]:
         """Run one turn and call on_sentence as each sentence completes.
 
@@ -242,15 +301,26 @@ class DeskbotLlm:
         complete_turn and then splits the finished reply. History matches
         complete_turn for the same tool calls and spoken text.
 
+        should_stop, when it returns true, cancels the in-flight model stream
+        and returns only the sentences already handed to on_sentence. A model
+        with no stream is allowed to finish, and any sentence not yet handed
+        over is dropped.
+
         Raises PartialReplyError when some sentences were already delivered
         and the stream then fails. Raises LlmError when it fails first.
         """
         if not self._supports_streaming():
             reply, new_history = self.complete_turn(text, history)
+            spoken: list[str] = []
             for sentence in split_sentences(reply):
+                if should_stop is not None and should_stop():
+                    return history_after_cancel(history, text, spoken)
+                spoken.append(sentence)
                 on_sentence(sentence)
+            if should_stop is not None and should_stop():
+                return history_after_cancel(history, text, spoken)
             return reply, new_history
-        return self._run(self._stream_turn(text, history, on_sentence, on_text))
+        return self._run(self._stream_turn(text, history, on_sentence, on_text, should_stop))
 
     def _supports_streaming(self) -> bool:
         """FunctionModel can stream only when a stream_function was given."""
@@ -295,6 +365,7 @@ class DeskbotLlm:
         history: list[ModelMessage],
         on_sentence: Callable[[str], None],
         on_text: Callable[[str], None] | None,
+        should_stop: Callable[[], bool] | None = None,
     ) -> tuple[str, list[ModelMessage]]:
         if self.agent is None or not self.ready:
             raise LlmError(self.not_ready_reason or 'LLM is not ready')
@@ -302,20 +373,40 @@ class DeskbotLlm:
         spoken: list[str] = []
 
         def deliver(sentence: str) -> None:
+            if should_stop is not None and should_stop():
+                return
             spoken.append(sentence)
             on_sentence(sentence)
 
         try:
             reply, new_history = await self._run_agent_stream(
-                text, snapshot, deliver, on_text)
-        except UsageLimitExceeded:
-            kept = list(snapshot)
-            kept.append(user_request(text))
-            kept.append(assistant_text(TOOL_LIMIT_REPLY))
-            if TOOL_LIMIT_REPLY not in spoken:
-                _emit_block(TOOL_LIMIT_REPLY, deliver)
-            return TOOL_LIMIT_REPLY, trim_history(kept)
+                text, snapshot, deliver, on_text, should_stop, spoken)
+        except RunCancelled as exc:
+            run_messages = exc.all_messages()
+            return history_after_cancel(snapshot, text, spoken, run_messages)
+        except asyncio.CancelledError as exc:
+            if should_stop is None or not should_stop():
+                raise
+            cancelled = RunCancelled.from_cancellation(exc)
+            run_messages = None if cancelled is None else cancelled.all_messages()
+            return history_after_cancel(snapshot, text, spoken, run_messages)
         except Exception as exc:
+            # Cancelling the run can surface as a stream error while the
+            # context tears down. The caller asked to stop, so keep the
+            # sentences already published instead of failing the turn.
+            if should_stop is not None and should_stop():
+                run_messages = None
+                cancelled = RunCancelled.from_cancellation(exc)
+                if cancelled is not None:
+                    run_messages = cancelled.all_messages()
+                return history_after_cancel(snapshot, text, spoken, run_messages)
+            if isinstance(exc, UsageLimitExceeded):
+                kept = list(snapshot)
+                kept.append(user_request(text))
+                kept.append(assistant_text(TOOL_LIMIT_REPLY))
+                if TOOL_LIMIT_REPLY not in spoken:
+                    _emit_block(TOOL_LIMIT_REPLY, deliver)
+                return TOOL_LIMIT_REPLY, trim_history(kept)
             detail = str(exc) if isinstance(exc, LlmError) else redact_secrets(str(exc))
             if spoken:
                 raise PartialReplyError(' '.join(spoken), detail) from None
@@ -351,26 +442,56 @@ class DeskbotLlm:
         history: list[ModelMessage],
         on_sentence: Callable[[str], None],
         on_text: Callable[[str], None] | None,
+        should_stop: Callable[[], bool] | None = None,
+        spoken: list[str] | None = None,
     ) -> tuple[str, list[ModelMessage]]:
-        """Same graph as _run_agent, streaming each model request."""
+        """Same graph as _run_agent, streaming each model request.
+
+        When should_stop is set, the model stream is cancelled and this
+        returns only what on_sentence already accepted. spoken is that list,
+        kept so a RunCancelled raised while leaving the run still has it.
+        """
         assert self.agent is not None
+        cancelled = False
         async with self.agent.iter(
             text,
             deps=self.deps,
             message_history=history,
             usage_limits=UsageLimits(request_limit=MAX_TOOL_ROUNDS),
         ) as agent_run:
-            async for node in agent_run:
-                if not Agent.is_model_request_node(node):
-                    continue
-                said = say_from_parts(node.request.parts)
-                if said:
-                    _emit_block(said, on_sentence)
-                    return _short_circuit(agent_run, node, said)
-                await self._stream_model_text(node, agent_run, on_sentence, on_text)
-            result = agent_run.result
-            output = '' if result is None else str(result.output or '').strip()
-            return output, list(agent_run.all_messages())
+            self._set_active_run(agent_run)
+            try:
+                async for node in agent_run:
+                    if should_stop is not None and should_stop():
+                        agent_run.cancel()
+                        cancelled = True
+                        break
+                    if not Agent.is_model_request_node(node):
+                        continue
+                    said = say_from_parts(node.request.parts)
+                    if said:
+                        if should_stop is not None and should_stop():
+                            agent_run.cancel()
+                            cancelled = True
+                            break
+                        _emit_block(said, on_sentence)
+                        return _short_circuit(agent_run, node, said)
+                    stopped = await self._stream_model_text(
+                        node, agent_run, on_sentence, on_text, should_stop)
+                    if stopped:
+                        agent_run.cancel()
+                        cancelled = True
+                        break
+                if cancelled:
+                    # Let a same-thread cancel() land before we build a result.
+                    await asyncio.sleep(0)
+            finally:
+                self._set_active_run(None)
+        if cancelled:
+            return history_after_cancel(history, text, spoken or [])
+        result = agent_run.result
+        output = '' if result is None else str(result.output or '').strip()
+        return output, list(agent_run.all_messages())
 
     async def _stream_model_text(
         self,
@@ -378,12 +499,29 @@ class DeskbotLlm:
         agent_run: Any,
         on_sentence: Callable[[str], None],
         on_text: Callable[[str], None] | None,
-    ) -> None:
-        """Read one model stream. Text is spoken; a tool call is not."""
+        should_stop: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Read one model stream. Text is spoken; a tool call is not.
+
+        Returns true when the caller asked to stop. The next event is not
+        pulled after that, so the model stream is closed instead of drained.
+        """
         splitter = SentenceBuffer()
         speak = True
+        stopped = False
         async with node.stream(agent_run.ctx) as handle:
-            async for event in handle:
+            iterator = handle.__aiter__()
+            while True:
+                if should_stop is not None and should_stop():
+                    stopped = True
+                    break
+                try:
+                    event = await iterator.__anext__()
+                except StopAsyncIteration:
+                    break
+                if should_stop is not None and should_stop():
+                    stopped = True
+                    break
                 kind, fragment = _stream_fragment(event)
                 if kind == 'tool':
                     # This response is a tool call. Drop any unfinished
@@ -397,9 +535,15 @@ class DeskbotLlm:
                     on_text(fragment)
                 for sentence in splitter.push(fragment):
                     on_sentence(sentence)
-        if speak:
+                    if should_stop is not None and should_stop():
+                        stopped = True
+                        break
+                if stopped:
+                    break
+        if speak and not stopped:
             for sentence in splitter.flush():
                 on_sentence(sentence)
+        return stopped
 
 
 def _stream_fragment(event: Any) -> tuple[str, str]:

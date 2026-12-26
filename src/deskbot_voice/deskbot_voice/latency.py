@@ -39,6 +39,8 @@ TURN_IN_TOPIC = '/voice/turn_in'
 TURN_OUT_TOPIC = '/voice/turn_out'
 LATENCY_TOPIC = '/voice/latency'
 REPLY_STREAM_TOPIC = '/voice/reply_stream'
+# voice_node -> brain_node. Stop the in-flight streamed reply.
+CANCEL_TOPIC = '/voice/cancel'
 
 # Brain stamps copied from /voice/turn_out onto the voice turn.
 # llm_start is the moment the model call begins, so brain_wait and
@@ -74,6 +76,27 @@ _ENVELOPE_LIMIT = 32
 def new_turn_id() -> str:
     """Short id. Unique enough for turns in flight, readable in a log line."""
     return uuid.uuid4().hex[:8]
+
+
+def encode_cancel(turn_id: str, reply_id: str = '') -> str:
+    """Tell the brain to stop one streamed reply. Empty fields are allowed."""
+    return json.dumps(
+        {'turn_id': turn_id or '', 'reply_id': reply_id or ''},
+        separators=(',', ':'))
+
+
+def decode_cancel(payload: str) -> dict | None:
+    """Return ``{turn_id, reply_id}`` or None when the payload is not a cancel."""
+    data = _load_object(payload)
+    if data is None:
+        return None
+    turn_id = data.get('turn_id', '')
+    reply_id = data.get('reply_id', '')
+    if not isinstance(turn_id, str) or not isinstance(reply_id, str):
+        return None
+    if 'turn_id' not in data and 'reply_id' not in data:
+        return None
+    return {'turn_id': turn_id, 'reply_id': reply_id}
 
 
 class VoiceTurnLog:
@@ -469,6 +492,53 @@ class ReplyJobs:
         self._envelopes: list[dict] = []
         self._jobs: list[SpeechJob] = []
         self._by_reply: dict[str, SpeechJob] = {}
+        self._abandoned_turns: set[str] = set()
+        self._abandoned_replies: set[str] = set()
+
+    def abandon(self, turn_id: str = '', reply_id: str = '') -> None:
+        """Drop an interrupted turn so its summary cannot attach to a later one.
+
+        A barge-in does not publish a latency line. Late envelopes and stream
+        events for these ids are ignored.
+        """
+        with self._lock:
+            if turn_id:
+                self._abandoned_turns.add(turn_id)
+                self._open.pop(turn_id, None)
+            if reply_id:
+                self._abandoned_replies.add(reply_id)
+            doomed = [
+                job for job in self._jobs
+                if (reply_id and job.reply_id == reply_id)
+                or (turn_id and job.turn is not None and job.turn.turn_id == turn_id)
+            ]
+            for job in doomed:
+                job.logged = True
+                if job in self._jobs:
+                    self._jobs.remove(job)
+                if job.reply_id:
+                    self._abandoned_replies.add(job.reply_id)
+                    self._by_reply.pop(job.reply_id, None)
+            if turn_id:
+                self._envelopes = [
+                    env for env in self._envelopes if env.get('turn_id') != turn_id
+                ]
+            self._trim_abandoned()
+
+    def is_abandoned(self, turn_id: str = '', reply_id: str = '') -> bool:
+        with self._lock:
+            return self._is_abandoned(turn_id, reply_id)
+
+    def _is_abandoned(self, turn_id: str = '', reply_id: str = '') -> bool:
+        if turn_id and turn_id in self._abandoned_turns:
+            return True
+        return bool(reply_id and reply_id in self._abandoned_replies)
+
+    def _trim_abandoned(self) -> None:
+        if len(self._abandoned_turns) > 64:
+            self._abandoned_turns = set(list(self._abandoned_turns)[-64:])
+        if len(self._abandoned_replies) > 64:
+            self._abandoned_replies = set(list(self._abandoned_replies)[-64:])
 
     def open_turn(self, turn: VoiceTurnLog) -> None:
         if not turn.turn_id:
@@ -502,6 +572,11 @@ class ReplyJobs:
         if not reply_id:
             return
         with self._lock:
+            if self._is_abandoned(turn_id, reply_id):
+                if turn_id:
+                    self._abandoned_turns.add(turn_id)
+                self._abandoned_replies.add(reply_id)
+                return
             job = self._by_reply.get(reply_id)
             if job is None:
                 job = SpeechJob('', received_at)
@@ -523,6 +598,11 @@ class ReplyJobs:
         if not reply_id:
             return None
         with self._lock:
+            if self._is_abandoned(turn_id, reply_id):
+                if turn_id:
+                    self._abandoned_turns.add(turn_id)
+                self._abandoned_replies.add(reply_id)
+                return None
             job = self._by_reply.get(reply_id)
             if job is None:
                 job = SpeechJob(spoken, time.time())
@@ -559,6 +639,8 @@ class ReplyJobs:
         if not reply_id:
             return None
         with self._lock:
+            if self._is_abandoned('', reply_id):
+                return None
             job = self._by_reply.get(reply_id)
             if job is None:
                 return None
@@ -573,6 +655,8 @@ class ReplyJobs:
         if env is None:
             return None
         with self._lock:
+            if self._is_abandoned(env.get('turn_id') or '', ''):
+                return None
             spoken = env['text'].strip()
             for job in self._jobs:
                 if not job.text or job.text != spoken:

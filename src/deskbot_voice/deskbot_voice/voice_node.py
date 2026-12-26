@@ -13,6 +13,12 @@ complete WAV bytes out) and connects it to the brain:
 finished sentence is synthesized as it arrives and sent as its own WAV.
 One [latency] line per turn is also published as JSON on /voice/latency.
 first_audio_sent is the first sentence's WAV, not the last.
+
+With barge_in on, a reply also sends text frames reply_start, reply_end,
+and stop. Sustained speech while that reply is generating or still playing
+drops the rest of it, tells the client to stop, and asks the brain to
+cancel the stream on /voice/cancel. The interrupting audio stays in the
+segmenter and becomes the next utterance. A short noise does not.
 """
 import asyncio
 import collections
@@ -25,11 +31,20 @@ import threading
 import time
 import wave
 
+from deskbot_voice.barge import (
+    MicSession,
+    ReplyGate,
+    decode_client_event,
+    encode_server_event,
+    wav_duration_s,
+)
 from deskbot_voice.latency import (
     ReplyJobs,
     StreamAssembler,
     VoiceTurnLog,
     decode_reply_event,
+    decode_turn_out,
+    encode_cancel,
     encode_latency,
     encode_turn_in,
     format_summary,
@@ -347,6 +362,10 @@ def main(args=None) -> None:
             self.declare_parameter('turn_complete_threshold', TURN_COMPLETE_THRESHOLD)
             self.declare_parameter('max_silence_ms', MAX_SILENCE_MS)
             self.declare_parameter('end_silence_ms', END_SILENCE_MS)
+            self.declare_parameter('barge_in', True)
+            self.declare_parameter('barge_in_min_speech_ms', 200.0)
+            self.declare_parameter('barge_playback_tail_ms', 400.0)
+            self.declare_parameter('cancel_topic', '/voice/cancel')
 
             self.host = self.get_parameter('host').value
             self.port = int(self.get_parameter('port').value)
@@ -369,6 +388,14 @@ def main(args=None) -> None:
                 self.get_parameter('turn_complete_threshold').value)
             self._max_silence_ms = float(self.get_parameter('max_silence_ms').value)
             self._end_silence_ms = float(self.get_parameter('end_silence_ms').value)
+            self._barge_enabled = bool(self.get_parameter('barge_in').value)
+            self._gate = ReplyGate(
+                enabled=self._barge_enabled,
+                min_speech_ms=float(self.get_parameter('barge_in_min_speech_ms').value),
+                playback_tail_ms=float(self.get_parameter('barge_playback_tail_ms').value),
+                chunk_s=CHUNK_MS / 1000.0,
+            )
+            cancel_topic = self.get_parameter('cancel_topic').value
 
             self.get_logger().info('Loading Silero VAD (ONNX)...')
             self._vad_lock = threading.Lock()
@@ -406,6 +433,7 @@ def main(args=None) -> None:
                     String, reply_stream_topic, self._on_reply_stream, 20)
             self._turn_in_pub = None
             self._latency_pub = None
+            self._cancel_pub = self.create_publisher(String, cancel_topic, 10)
             if self._latency_logging:
                 self._turn_in_pub = self.create_publisher(String, turn_in_topic, 10)
                 self._latency_pub = self.create_publisher(String, latency_topic, 10)
@@ -441,6 +469,14 @@ def main(args=None) -> None:
         def _on_turn_out(self, msg: String) -> None:
             # Brain replies that are not a voice turn (attention, terminal)
             # carry an empty or unknown id. ReplyJobs ignores those.
+            env = decode_turn_out(msg.data)
+            if env is not None and (
+                self._replies.is_abandoned(env['turn_id'], '')
+                or self._gate.drops('', env['turn_id'])
+            ):
+                self._gate.ignore_plain(env['text'])
+                self._replies.abandon(env['turn_id'], '')
+                return
             done = self._replies.on_envelope(msg.data)
             if done is not None:
                 self._emit_latency(done)
@@ -450,6 +486,9 @@ def main(args=None) -> None:
                 return
             event = decode_reply_event(msg.data)
             if event is None:
+                return
+            if self._gate.observe_event(
+                    event['turn_id'], event['reply_id'], event['text'], event['kind']):
                 return
             sentences, ended = self._assembler.push(msg.data)
             now = time.time()
@@ -467,13 +506,18 @@ def main(args=None) -> None:
                     'op': 'sentence',
                     'text': sentence,
                     'reply_id': reply_id,
+                    'turn_id': event['turn_id'],
                 })
             if ended:
-                self._enqueue({'op': 'end', 'reply_id': reply_id})
+                self._enqueue({
+                    'op': 'end',
+                    'reply_id': reply_id,
+                    'turn_id': event['turn_id'],
+                })
 
         def _on_text_out(self, msg: String) -> None:
             text = msg.data.strip()
-            if not text:
+            if not text or self._gate.suppresses_plain(text):
                 return
             self.get_logger().info(
                 f'Received from brain on {self._text_out_topic}: {text}')
@@ -491,7 +535,31 @@ def main(args=None) -> None:
             job = None
             if self._latency_logging:
                 job = self._replies.on_reply(text, received_at)
-            self._enqueue({'op': 'plain', 'text': text, 'job': job})
+            self._enqueue({'op': 'plain', 'text': text, 'job': job, 'reply_id': '', 'turn_id': ''})
+
+        def _publish_cancel(self, turn_id: str, reply_id: str) -> None:
+            if self._cancel_pub is None:
+                return
+            out = String()
+            out.data = encode_cancel(turn_id, reply_id)
+            self._cancel_pub.publish(out)
+
+        async def _broadcast(self, payload) -> None:
+            clients = list(self._audio_clients)
+            for ws in clients:
+                try:
+                    await ws.send(payload)
+                except Exception as exc:  # noqa: BLE001
+                    self.get_logger().warning(f'Send to audio client failed: {exc}')
+
+        async def _apply_barge(self, decision) -> None:
+            self._replies.abandon(decision.turn_id, decision.reply_id)
+            self.get_logger().info(
+                f'Barge-in ({decision.source}) stopped reply '
+                f'{decision.reply_id or "-"} turn {decision.turn_id or "-"}')
+            if self._gate.enabled:
+                await self._broadcast(encode_server_event('stop'))
+            self._publish_cancel(decision.turn_id, decision.reply_id)
 
         def _publish_turn_in(self, turn_id: str, text: str) -> None:
             if self._turn_in_pub is None:
@@ -538,21 +606,30 @@ def main(args=None) -> None:
             job = None
             if self._latency_logging:
                 job = self._replies.on_reply(chosen, received_at)
-            await self._speech_queue.put({'op': 'plain', 'text': chosen, 'job': job})
+            await self._speech_queue.put({
+                'op': 'plain', 'text': chosen, 'job': job, 'reply_id': '', 'turn_id': '',
+            })
 
         async def _handle_speech(self, item: dict) -> None:
             op = item.get('op')
+            reply_id = item.get('reply_id') or ''
+            turn_id = item.get('turn_id') or ''
+            if self._gate.drops(reply_id, turn_id):
+                return
             if op == 'plain':
-                await self._speak(item['text'], item.get('job'))
+                await self._speak(item['text'], item.get('job'), reply_id, turn_id)
                 return
             if op == 'sentence':
-                await self._speak_sentence(item['text'], item.get('reply_id') or '')
+                await self._speak_sentence(item['text'], reply_id, turn_id)
                 return
             if op == 'end':
-                await self._finish_stream(item.get('reply_id') or '')
+                if self._gate.enabled:
+                    await self._broadcast(encode_server_event('reply_end'))
+                self._gate.note_send_complete()
+                await self._finish_stream(reply_id)
 
-        async def _speak_sentence(self, text: str, reply_id: str) -> None:
-            clip = await self._synthesize_and_send(text)
+        async def _speak_sentence(self, text: str, reply_id: str, turn_id: str = '') -> None:
+            clip = await self._synthesize_and_send(text, reply_id, turn_id)
             if not self._latency_logging or not reply_id:
                 return
             merged = merge_audio_stamps(self._stream_audio.get(reply_id), clip)
@@ -569,15 +646,24 @@ def main(args=None) -> None:
             if done is not None:
                 self._emit_latency(done)
 
-        async def _synthesize_and_send(self, text: str) -> dict:
+        async def _synthesize_and_send(
+            self, text: str, reply_id: str = '', turn_id: str = '',
+        ) -> dict:
+            phase = self._gate.begin_wav(reply_id, turn_id)
+            if phase == 'drop':
+                return {}
             try:
                 wav_bytes = await asyncio.to_thread(
                     voice_to_wav_bytes, self.voice, text)
             except Exception as exc:  # noqa: BLE001
                 self.get_logger().error(f'TTS failed: {exc}')
                 return {}
+            if self._gate.drops(reply_id, turn_id):
+                return {}
             tts_done = time.time()
             stamps = {'tts_done': tts_done}
+            if phase == 'first' and self._gate.enabled:
+                await self._broadcast(encode_server_event('reply_start'))
             clients = list(self._audio_clients)
             if not clients:
                 self.get_logger().warning(
@@ -594,13 +680,19 @@ def main(args=None) -> None:
                     stamps['first_audio_sent'] = time.time()
                     sent = True
             if sent:
+                self._gate.note_audio(wav_duration_s(wav_bytes), time.time())
                 self.get_logger().info(
                     f'Sent spoken reply ({len(wav_bytes)} WAV bytes) to '
                     f'{len(clients)} audio client(s)')
             return stamps
 
-        async def _speak(self, text: str, job=None) -> None:
-            stamps = await self._synthesize_and_send(text)
+        async def _speak(self, text: str, job=None, reply_id: str = '', turn_id: str = '') -> None:
+            stamps = await self._synthesize_and_send(text, reply_id, turn_id)
+            if self._gate.drops(reply_id, turn_id):
+                return
+            if self._gate.enabled and stamps:
+                await self._broadcast(encode_server_event('reply_end'))
+            self._gate.note_send_complete()
             if 'first_audio_sent' in stamps:
                 stamps['turn_complete'] = time.time()
             done = self._replies.finish_audio(job, stamps)
@@ -623,10 +715,17 @@ def main(args=None) -> None:
                 turn_complete_threshold=self._turn_complete_threshold,
                 on_turn_error=self._log_turn_error,
             )
+            session = MicSession(seg, self._gate, vad_threshold=self.vad_threshold)
             # Arrival time of the last chunk that still counted as speech.
             last_voice_at = None
             try:
                 async for message in ws:
+                    if isinstance(message, str):
+                        if decode_client_event(message) == 'barge_in':
+                            decision = self._gate.client_barge(time.time())
+                            if decision is not None:
+                                await self._apply_barge(decision)
+                        continue
                     if (not isinstance(message, (bytes, bytearray))
                             or len(message) != CHUNK_BYTES):
                         continue
@@ -637,15 +736,22 @@ def main(args=None) -> None:
                         prob = vad(torch.from_numpy(audio_f32.copy()),
                                    SAMPLE_RATE).item()
                     was_in_speech = seg.in_speech
-                    clip, event = seg.feed(audio_f32, prob)
+                    fed = session.feed(audio_f32, prob, now)
                     seg.start_check_thread()
-                    if event == 'start' or (
+                    if fed.barge is not None:
+                        await self._apply_barge(fed.barge)
+                    if fed.event == 'start' or (
                             was_in_speech and prob >= seg.silence_threshold):
                         last_voice_at = now
-                    if event == 'start':
+                    if fed.event == 'start':
                         self.get_logger().info('Speech started, listening...')
-                    elif event == 'end':
+                    elif fed.event == 'end':
                         vad.reset_states()
+                        if fed.discard:
+                            self.get_logger().info(
+                                'Ignored short noise during a reply')
+                            last_voice_at = None
+                            continue
                         reason = seg.last_end_reason or 'fixed_silence'
                         if seg.last_eot_probability is None:
                             self.get_logger().info(f'Utterance ended ({reason})')
@@ -664,7 +770,10 @@ def main(args=None) -> None:
                                 now if last_voice_at is None else last_voice_at)
                             timing.mark('speech_end', now)
                         last_voice_at = None
-                        text = await asyncio.to_thread(self._transcribe, clip)
+                        text = ''
+                        if fed.clip is not None and not fed.discard:
+                            text = await asyncio.to_thread(self._transcribe, fed.clip)
+                            text = (text or '').strip()
                         if timing is not None:
                             timing.mark('transcript_ready')
                             timing.text = text or ''
@@ -675,9 +784,12 @@ def main(args=None) -> None:
                                 # Envelope first, then the plain transcript.
                                 self._publish_turn_in(timing.turn_id, text)
                             self._publish_text_in(text)
+                            self._gate.open_window(
+                                timing.turn_id if timing is not None else '',
+                                time.time())
                         else:
                             self.get_logger().info('Heard speech but no words')
-                            if timing is not None:
+                            if timing is not None and not fed.discard:
                                 self._emit_latency(timing)
             except websockets.ConnectionClosed:
                 pass
