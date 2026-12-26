@@ -3,7 +3,7 @@
 <package format="3">
   <name>deskbot_chat</name>
   <version>0.0.0</version>
-  <description>Terminal stand-in and Grok brain for Deskbot text chat.</description>
+  <description>Terminal stand-in and model-agnostic PydanticAI brain for Deskbot text chat.</description>
   <maintainer email="8241296+kvpendergast@users.noreply.github.com">kvpendergast</maintainer>
   <license>Apache-2.0</license>
 

@@ -1,0 +1,2 @@
+# Default install keeps xAI/Grok working. Add extras for other providers.
+pydantic-ai-slim[xai]>=2.0

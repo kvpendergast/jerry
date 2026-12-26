@@ -1,4 +1,6 @@
 .env
+.env.*
+!.env.example
 src/deskbot_sim/.env
 build/
 install/

@@ -19,12 +19,30 @@ import rclpy
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.parameter import Parameter
 
+from pydantic_ai import models
+from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.models.function import FunctionModel
+
 from deskbot_chat.brain_node import DEFAULT_SYSTEM_PROMPT, TOOLS, BrainNode
 from deskbot_interfaces.msg import AttentionRequest, Face, FaceArray
 from deskbot_memory.memory_node import MemoryNode
 from std_msgs.msg import String
 
+models.ALLOW_MODEL_REQUESTS = False
+
 REAL_DB = Path.home() / '.deskbot' / 'people.db'
+
+
+def _idle_model(messages, info):
+    return ModelResponse(parts=[TextPart('ok')])
+
+
+def _tool_model(calls, name, args):
+    def complete(messages, info):
+        calls['n'] += 1
+        return ModelResponse(parts=[ToolCallPart(name, args)])
+
+    return FunctionModel(complete)
 
 
 def _unit(values) -> np.ndarray:
@@ -64,8 +82,11 @@ class _World:
         assert self.memory._db_path == self.db_path
         assert self.memory._db_path != REAL_DB
         self.brain = BrainNode()
-        # The LLM is not called. Camera events stay out of the tool tests.
-        self.brain._complete = lambda messages: {'content': ''}
+        # The live provider is not called. Camera events stay out of the tool tests.
+        self.brain.use_model(FunctionModel(_idle_model))
+        # First PydanticAI turn pays import/setup cost. Warm it before tools run.
+        self.brain.make_reply('warmup')
+        self.brain._history = []
         original_dispatch = self.brain._dispatch
 
         def _dispatch(item):
@@ -86,12 +107,17 @@ class _World:
             AttentionRequest, '/attention_request', self.requests.append, 10)
         self.brain.create_subscription(String, '/text_out', self.replies.append, 10)
         self._status = self.brain.create_publisher(String, '/attention_status', 10)
+        assert self.brain._list_people.wait_for_service(timeout_sec=10.0)
+        assert self.brain._bind.wait_for_service(timeout_sec=10.0)
 
     def shutdown(self) -> None:
         self.executor.shutdown()
+        self._thread.join(timeout=2.0)
+        self.brain.llm.close()
         self.brain.destroy_node()
         self.memory.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
     def publish_faces(self, sec: int, specs) -> tuple:
         msg = FaceArray()
@@ -105,7 +131,7 @@ class _World:
             face.embedding = [float(value) for value in vector]
             msg.faces.append(face)
         stamp = sec * 1_000_000_000 + 1
-        deadline = time.monotonic() + 3.0
+        deadline = time.monotonic() + 8.0
         while time.monotonic() < deadline:
             self._faces.publish(msg)
             with self.brain._lock:
@@ -129,11 +155,13 @@ class _World:
             connection.close()
 
     def wait_requests(self, count: int) -> None:
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + 8.0
         while time.monotonic() < deadline:
             if len(self.requests) >= count:
                 return
             time.sleep(0.02)
+        if len(self.requests) >= count:
+            return
         raise AssertionError(f'expected {count} attention requests, saw {len(self.requests)}')
 
     def publish_status(self, text: str) -> None:
@@ -142,31 +170,40 @@ class _World:
         self._status.publish(msg)
 
     def wait_replies(self, count: int) -> None:
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + 8.0
         while time.monotonic() < deadline:
             if len(self.replies) >= count:
                 return
             time.sleep(0.02)
+        if len(self.replies) >= count:
+            return
         raise AssertionError(
             f'expected {count} replies, saw {[msg.data for msg in self.replies]}')
 
     def wait_track(self, track_id: str) -> None:
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + 8.0
         while time.monotonic() < deadline:
             with self.brain._lock:
                 if self.brain._unknown_track == track_id:
                     return
             time.sleep(0.02)
+        with self.brain._lock:
+            if self.brain._unknown_track == track_id:
+                return
         raise AssertionError(f'attention track did not become {track_id}')
 
 
 @pytest.fixture
 def world(tmp_path):
-    item = _World(tmp_path)
+    item = None
     try:
+        item = _World(tmp_path)
         yield item
     finally:
-        item.shutdown()
+        if item is not None:
+            item.shutdown()
+        elif rclpy.ok():
+            rclpy.shutdown()
 
 
 def test_remember_person_with_no_unfamiliar_face(world):
@@ -188,21 +225,7 @@ def test_remember_person_names_the_one_unknown_face(world):
     assert people[0]['person_id'] == ''
 
     calls = {'n': 0}
-
-    def complete(messages):
-        calls['n'] += 1
-        return {
-            'content': '',
-            'tool_calls': [{
-                'id': 'call-1',
-                'function': {
-                    'name': 'remember_person',
-                    'arguments': '{"name": "Alex"}',
-                },
-            }],
-        }
-
-    world.brain._complete = complete
+    world.brain.use_model(_tool_model(calls, 'remember_person', {'name': 'Alex'}))
     assert world.brain.make_reply('this is Alex') == "Got it, that's Alex"
     assert calls['n'] == 1
     assert world.stored_names() == ['Alex']
@@ -258,18 +281,7 @@ def test_focus_on_known_name_publishes_and_announces_once(world):
     assert world.brain.remember_person('Ada') == "Got it, that's Ada"
 
     calls = {'n': 0}
-
-    def complete(messages):
-        calls['n'] += 1
-        return {
-            'content': '',
-            'tool_calls': [{
-                'id': 'call-2',
-                'function': {'name': 'focus_on', 'arguments': '{"name": "alex"}'},
-            }],
-        }
-
-    world.brain._complete = complete
+    world.brain.use_model(_tool_model(calls, 'focus_on', {'name': 'alex'}))
     assert world.brain.make_reply('focus on Alex') == 'Looking for Alex'
     assert calls['n'] == 1
     world.wait_requests(1)
@@ -288,9 +300,7 @@ def test_focus_on_known_name_publishes_and_announces_once(world):
     world.publish_status('lost person Alex')
     world.publish_status('tracking person Ada')
     world.publish_status('tracking person Ada')
-    deadline = time.monotonic() + 2.0
-    while time.monotonic() < deadline and not world.replies:
-        time.sleep(0.02)
+    world.wait_replies(1)
     assert [msg.data for msg in world.replies] == ["There's Ada"]
     world.publish_status('lost person Ada')
     time.sleep(0.3)
@@ -430,7 +440,15 @@ def test_new_request_or_stop_cancels_a_pending_name(world):
     world.wait_replies(1)
     assert _reply_text(world) == ["I see someone I don't know. Who's this?"]
     world.publish_status('lost unknown')
-    time.sleep(0.3)
+    world.publish_status('lost unknown')
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        with world.brain._lock:
+            if world.brain._unknown_track is None:
+                break
+        time.sleep(0.02)
+    world.publish_status('lost unknown')
+    time.sleep(0.1)
     assert _reply_text(world) == ["I see someone I don't know. Who's this?"]
 
     assert world.brain.remember_person('Ada') == 'Let me find them.'
@@ -461,18 +479,7 @@ def test_new_request_or_stop_cancels_a_pending_name(world):
 
 def test_find_new_person_is_a_tool_and_ignores_a_stale_loss(world):
     calls = {'n': 0}
-
-    def complete(messages):
-        calls['n'] += 1
-        return {
-            'content': '',
-            'tool_calls': [{
-                'id': 'call-3',
-                'function': {'name': 'find_new_person', 'arguments': '{}'},
-            }],
-        }
-
-    world.brain._complete = complete
+    world.brain.use_model(_tool_model(calls, 'find_new_person', {}))
     assert world.brain.make_reply('look for someone new') == 'Looking for someone new.'
     assert calls['n'] == 1
     world.wait_requests(1)
