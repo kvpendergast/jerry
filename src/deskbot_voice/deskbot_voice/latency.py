@@ -5,8 +5,13 @@ Pure bookkeeping shared by voice_node and brain_node. No ROS imports.
 Wall-clock stamps use time.time() so the two processes can be compared on
 one machine. llm_first_token is the first streamed text fragment.
 first_sentence is when that sentence was emitted. The summary prints n/a
-when a stamp was never set. end_reason is reserved for a later end-of-turn
-detector and is omitted from the summary until something sets it.
+when a stamp was never set. end_reason is how the utterance ended
+(smart_turn_complete, max_silence, fixed_silence, max_length). The summary
+appends it as ``eot``, with the Smart Turn probability and inference time
+when the model ran. reply_to_voice is first_sentence -> reply_received when
+the brain stamped the sentence (a streamed sentence arrives before
+llm_done). Otherwise it is llm_done -> reply_received. A negative gap is
+n/a.
 
 /text_in and /text_out stay plain text. The turn id travels beside them:
 
@@ -78,8 +83,10 @@ class VoiceTurnLog:
         self.turn_id = turn_id or ''
         self.text = text or ''
         self.reply = ''
-        # Set by a later end-of-turn detector (silence, smart-turn, ...).
+        # smart_turn_complete, max_silence, fixed_silence, or max_length.
         self.end_reason: str | None = None
+        self.eot_probability: float | None = None
+        self.eot_infer_ms: int | None = None
         self.stamps: dict[str, float] = {}
 
     def mark(self, stage: str, when: float | None = None) -> None:
@@ -94,8 +101,44 @@ def _ms(stamps: dict[str, float], start: str, end: str) -> int | None:
     return int(round((stamps[end] - stamps[start]) * 1000.0))
 
 
+def _reply_to_voice_ms(stamps: dict[str, float]) -> int | None:
+    """Delay until voice_node has the reply, or None when that gap is negative.
+
+    Streaming publishes the first sentence before llm_done, so
+    llm_done -> reply_received goes negative. Measure from first_sentence
+    when the brain recorded it.
+    """
+    if 'first_sentence' in stamps and 'reply_received' in stamps:
+        value = _ms(stamps, 'first_sentence', 'reply_received')
+    else:
+        value = _ms(stamps, 'llm_done', 'reply_received')
+    if value is None or value < 0:
+        return None
+    return value
+
+
+def _interval_ms(label: str, start: str, end: str, stamps: dict[str, float]) -> int | None:
+    if label == 'reply_to_voice':
+        return _reply_to_voice_ms(stamps)
+    return _ms(stamps, start, end)
+
+
 def interval_ms(turn: VoiceTurnLog) -> dict[str, int | None]:
-    return {label: _ms(turn.stamps, start, end) for label, start, end in INTERVALS}
+    return {
+        label: _interval_ms(label, start, end, turn.stamps)
+        for label, start, end in INTERVALS
+    }
+
+
+def _eot_text(turn: VoiceTurnLog) -> str | None:
+    if not turn.end_reason:
+        return None
+    text = str(turn.end_reason)
+    if turn.eot_probability is not None:
+        text += f' p={float(turn.eot_probability):.2f}'
+    if turn.eot_infer_ms is not None:
+        text += f' infer={int(turn.eot_infer_ms)}'
+    return text
 
 
 def _show_text(text: str) -> str:
@@ -108,10 +151,11 @@ def format_summary(turn: VoiceTurnLog) -> str:
     """One readable line. Missing stages are n/a. end_reason is appended when set."""
     parts = [f'[latency] turn={turn.turn_id or "-"} "{_show_text(turn.text)}"']
     for label, start, end in INTERVALS:
-        value = _ms(turn.stamps, start, end)
+        value = _interval_ms(label, start, end, turn.stamps)
         parts.append(f'{label} {"n/a" if value is None else value}')
-    if turn.end_reason:
-        parts.append(f'eot {turn.end_reason}')
+    eot = _eot_text(turn)
+    if eot:
+        parts.append(f'eot {eot}')
     return ' | '.join(parts)
 
 
@@ -122,6 +166,8 @@ def latency_payload(turn: VoiceTurnLog) -> dict:
         'text': turn.text,
         'reply': turn.reply,
         'end_reason': turn.end_reason,
+        'eot_probability': turn.eot_probability,
+        'eot_infer_ms': turn.eot_infer_ms,
         'intervals_ms': interval_ms(turn),
         'stamps': {key: float(value) for key, value in turn.stamps.items()},
     }

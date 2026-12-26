@@ -178,7 +178,9 @@ the same numbers as JSON on `/voice/latency`.
 (`/voice/reply_stream`). `brain_node` parameters: `latency_logging` (true),
 `stream_replies` (true). Text typed on the terminal has no turn id. The
 summary leaves `llm_first_token` as `n/a` when the model call is not
-streamed, and leaves room for an end-of-turn reason.
+streamed. `reply_to_voice` is the delay from `first_sentence` to the first
+sentence arriving at `voice_node` when the brain stamped that sentence,
+otherwise from `llm_done` to `/text_out`. A negative gap is shown as `n/a`.
 
 With `stream_replies` on, the brain publishes each finished sentence on
 `/voice/reply_stream` while the model is still generating:
@@ -196,6 +198,43 @@ stamps `first_audio_sent` on the first of those. Attention lines, confirmation
 answers, and errors are one sentence plus `end`, so they are still spoken.
 Set `stream_replies` false on both nodes to speak the whole `/text_out` as
 one WAV again.
+
+### Voice end of turn
+
+Silero VAD still marks speech and silence. With `turn_detection` true (the
+default), a short silence runs [Pipecat Smart Turn v3](https://huggingface.co/pipecat-ai/smart-turn-v3)
+on the utterance audio so far. The weights are BSD-2-Clause. This repo does
+not ship them. Install `transformers` in the workspace venv and download the
+CPU int8 ONNX file once:
+
+```bash
+source ~/projects/ros2_ws/.venv/bin/activate
+pip install transformers
+mkdir -p ~/.deskbot/models
+curl -L -o ~/.deskbot/models/smart-turn-v3.2-cpu.onnx \
+  https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/main/smart-turn-v3.2-cpu.onnx
+```
+
+`voice_node` downloads that file on first use when `turn_model_path` is
+missing. Inference is ONNX Runtime on CPU. Features are Whisper log-mel
+from `transformers` (`WhisperFeatureExtractor`, 8 s, 16 kHz). A probability
+at or above `turn_complete_threshold` ends the turn and transcription
+starts. A lower score keeps the same utterance open until speech resumes
+or silence reaches `max_silence_ms`. The check runs at most once per
+silence pause, off the audio thread. If the model cannot be loaded or an
+inference fails, `voice_node` logs a warning and uses fixed silence.
+
+`voice_node` parameters: `turn_detection` (true), `turn_model_path`
+(`~/.deskbot/models/smart-turn-v3.2-cpu.onnx`), `turn_check_silence_ms`
+(200), `turn_complete_threshold` (0.5), `max_silence_ms` (1408),
+`end_silence_ms` (704, used when Smart Turn is off or the model fails).
+Audio frames are 32 ms, so 200 ms is six frames (192 ms) and 704 ms is the
+old 22-frame silence. The longest utterance is still 30 s. The latency
+line's `eot` field is the reason (`smart_turn_complete`, `max_silence`,
+`fixed_silence`, `max_length`) plus the Smart Turn probability and
+inference time in milliseconds when the model ran. The same fields are
+`end_reason`, `eot_probability`, and `eot_infer_ms` in the JSON on
+`/voice/latency`.
 
 ## Tests
 

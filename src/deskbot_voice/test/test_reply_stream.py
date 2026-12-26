@@ -142,3 +142,5 @@ def test_stream_latency_uses_the_first_sentence_audio():
     line_bits = json.loads(encode_latency(turn))
     assert line_bits['intervals_ms']['llm_first_token'] == 200
     assert line_bits['intervals_ms']['first_sentence'] == 400
+    # First sentence arrived at 12.0, before llm_done at 12.8.
+    assert line_bits['intervals_ms']['reply_to_voice'] == 600

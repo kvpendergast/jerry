@@ -13,6 +13,7 @@ from deskbot_voice.latency import (
     encode_turn_in,
     encode_turn_out,
     format_summary,
+    interval_ms,
     new_turn_id,
 )
 
@@ -128,6 +129,41 @@ def test_summary_missing_stages_and_end_reason():
 
     turn.end_reason = 'silence'
     assert format_summary(turn).endswith('| eot silence')
+
+    turn.end_reason = 'smart_turn_complete'
+    turn.eot_probability = 0.82
+    turn.eot_infer_ms = 11
+    assert format_summary(turn).endswith('| eot smart_turn_complete p=0.82 infer=11')
+    payload = json.loads(encode_latency(turn))
+    assert payload['end_reason'] == 'smart_turn_complete'
+    assert payload['eot_probability'] == 0.82
+    assert payload['eot_infer_ms'] == 11
+
+
+def test_reply_to_voice_uses_first_sentence_and_omits_a_negative_gap():
+    # Streaming: the first sentence is on the wire before llm_done, so
+    # llm_done -> reply_received would be -97 ms.
+    streamed = VoiceTurnLog('s', 'hi')
+    streamed.mark('llm_start', 4.0)
+    streamed.mark('first_sentence', 4.90)
+    streamed.mark('reply_received', 4.903)
+    streamed.mark('llm_done', 5.0)
+    assert interval_ms(streamed)['reply_to_voice'] == 3
+    assert 'reply_to_voice 3' in format_summary(streamed)
+    assert '-97' not in format_summary(streamed)
+
+    negative = VoiceTurnLog('n', 'hi')
+    negative.mark('llm_done', 5.0)
+    negative.mark('reply_received', 4.903)
+    assert interval_ms(negative)['reply_to_voice'] is None
+    assert 'reply_to_voice n/a' in format_summary(negative)
+    assert '-97' not in format_summary(negative)
+
+    # A non-streamed reply still measures llm_done -> reply_received.
+    plain = VoiceTurnLog('p', 'hi')
+    plain.mark('llm_done', 5.0)
+    plain.mark('reply_received', 5.002)
+    assert interval_ms(plain)['reply_to_voice'] == 2
 
 
 def test_reply_matching_by_id_either_order_and_unknown_replies():

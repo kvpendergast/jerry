@@ -23,6 +23,13 @@ def test_topics_match_brain_convention():
     assert "'turn_out_topic', '/voice/turn_out'" in src
     assert "'stream_replies', True" in src
     assert "'reply_stream_topic', '/voice/reply_stream'" in src
+    assert "'turn_detection', True" in src
+    assert "DEFAULT_TURN_MODEL_PATH" in src
+    assert voice_node.DEFAULT_TURN_MODEL_PATH.endswith('smart-turn-v3.2-cpu.onnx')
+    assert "'turn_check_silence_ms', TURN_CHECK_SILENCE_MS" in src
+    assert "'turn_complete_threshold', TURN_COMPLETE_THRESHOLD" in src
+    assert "'max_silence_ms', MAX_SILENCE_MS" in src
+    assert "'end_silence_ms', END_SILENCE_MS" in src
 
 
 def test_segmenter_ignores_silence():

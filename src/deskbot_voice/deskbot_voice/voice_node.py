@@ -5,7 +5,7 @@ Runs the same WebSocket audio protocol as the Mac/Pi audio client
 (16 kHz mono int16 PCM in 512-sample / 1024-byte binary frames in,
 complete WAV bytes out) and connects it to the brain:
 
-    mic -> WebSocket -> Silero VAD -> faster-whisper -> /voice/turn_in + /text_in
+    mic -> WebSocket -> Silero VAD -> Smart Turn -> faster-whisper -> /voice/turn_in + /text_in
     brain -> /voice/turn_out + /text_out -> Piper TTS -> WAV -> WebSocket
     brain -> /voice/reply_stream (sentences) -> Piper TTS -> one WAV each
 
@@ -18,6 +18,7 @@ import asyncio
 import collections
 import glob
 import io
+import math
 import os
 import sys
 import threading
@@ -64,48 +65,150 @@ def ensure_runtime_env() -> None:
 SAMPLE_RATE = 16000
 CHUNK_SAMPLES = 512  # 32 ms at 16 kHz (Silero VAD frame size)
 CHUNK_BYTES = CHUNK_SAMPLES * 2
+CHUNK_MS = CHUNK_SAMPLES * 1000.0 / SAMPLE_RATE
 SILENCE_THRESHOLD = 0.35
 END_SILENCE_CHUNKS = 22  # ~0.7 s of silence ends an utterance
+END_SILENCE_MS = 704  # 22 chunks; used when Smart Turn is off or fails
+TURN_CHECK_SILENCE_MS = 200  # six 32 ms chunks (192 ms) before a Smart Turn call
+MAX_SILENCE_MS = 1408  # 44 chunks, inside the 1.2–1.5 s fallback window
+TURN_COMPLETE_THRESHOLD = 0.5
 PRE_ROLL_CHUNKS = 10  # ~320 ms kept before speech starts
 MAX_UTTERANCE_SECONDS = 30
+DEFAULT_TURN_MODEL_PATH = '~/.deskbot/models/smart-turn-v3.2-cpu.onnx'
 # /text_out can be reordered ahead of the reply-stream messages that were
 # published first. Wait briefly so a streamed reply is not also spoken whole.
 PLAIN_REPLY_GRACE_S = 0.2
 
 
+def chunks_for_ms(ms) -> int:
+    """How many 32 ms frames cover ``ms``, rounded to the nearest frame."""
+    return max(1, int(round(float(ms) / CHUNK_MS)))
+
+
 class UtteranceSegmenter:
     """Turns per-chunk speech probabilities into finished utterance clips.
 
-    Pure state machine (no model inside) so it can be unit tested.
-    feed() returns a numpy array when an utterance ends, otherwise None.
+    Silero (or a test double) supplies ``prob``. When ``turn_model`` is set
+    and ``turn_detection`` is on, a short silence arms one Smart Turn call
+    for that pause. ``feed`` never calls the model. The audio thread calls
+    ``run_check`` or ``start_check_thread``, and a later ``feed`` applies
+    the result. The model is ``callable(audio_f32) -> probability`` and may
+    raise; a failure finishes the utterance with the fixed silence timeout.
+
+    ``feed`` returns ``(clip, event)``. ``clip`` is a numpy array when the
+    utterance ends. ``event`` is ``'start'``, ``'end'``, or ``None``.
+    ``last_end_reason`` is ``smart_turn_complete``, ``max_silence``,
+    ``fixed_silence``, or ``max_length``.
     """
 
     def __init__(self, vad_threshold=0.5, silence_threshold=SILENCE_THRESHOLD,
                  end_silence_chunks=END_SILENCE_CHUNKS,
                  pre_roll_chunks=PRE_ROLL_CHUNKS,
-                 max_seconds=MAX_UTTERANCE_SECONDS):
+                 max_seconds=MAX_UTTERANCE_SECONDS,
+                 turn_detection=True, turn_model=None,
+                 turn_check_chunks=None, max_silence_chunks=None,
+                 turn_complete_threshold=TURN_COMPLETE_THRESHOLD,
+                 on_turn_error=None):
         self.vad_threshold = vad_threshold
         self.silence_threshold = silence_threshold
         self.end_silence_chunks = end_silence_chunks
         self.max_chunks = int(max_seconds * SAMPLE_RATE / CHUNK_SAMPLES)
+        self.turn_detection = bool(turn_detection)
+        self._turn_model = turn_model
+        self.turn_check_chunks = (
+            chunks_for_ms(TURN_CHECK_SILENCE_MS)
+            if turn_check_chunks is None else int(turn_check_chunks))
+        self.max_silence_chunks = (
+            chunks_for_ms(MAX_SILENCE_MS)
+            if max_silence_chunks is None else int(max_silence_chunks))
+        if self.max_silence_chunks <= self.turn_check_chunks:
+            self.max_silence_chunks = self.turn_check_chunks + 1
+        self.turn_complete_threshold = float(turn_complete_threshold)
+        self._on_turn_error = on_turn_error
         self.pre_roll = collections.deque(maxlen=pre_roll_chunks)
-        self.speech_chunks = []
-        self.in_speech = False
-        self.silence_count = 0
+        self._lock = threading.Lock()
+        self._generation = 0
+        self.last_end_reason = None
+        self.last_eot_probability = None
+        self.last_eot_infer_ms = None
+        self._reset_locked()
 
     def reset(self):
+        with self._lock:
+            self._reset_locked()
+
+    def _reset_locked(self):
         self.pre_roll.clear()
         self.speech_chunks = []
         self.in_speech = False
         self.silence_count = 0
+        self._generation += 1
+        self._queued_audio = None
+        self._queued_generation = 0
+        self._pending = None
+        self._checked_this_pause = False
+        self._fallback = False
+        self._scored_probability = None
+        self._scored_infer_s = None
 
-    def _finish(self):
+    def _snapshot(self):
+        import numpy as np
+        if not self.speech_chunks:
+            return np.zeros(0, dtype=np.float32)
+        return np.concatenate(self.speech_chunks)
+
+    def _finish(self, reason):
         import numpy as np
         clip = np.concatenate(self.speech_chunks) if self.speech_chunks else None
-        self.reset()
-        return clip
+        self.last_end_reason = reason
+        self.last_eot_probability = self._scored_probability
+        if self._scored_infer_s is None:
+            self.last_eot_infer_ms = None
+        else:
+            self.last_eot_infer_ms = int(round(self._scored_infer_s * 1000.0))
+        self._reset_locked()
+        return clip, 'end'
 
-    def feed(self, audio_f32, prob):
+    def _abandon_pause(self):
+        """Speech resumed. Drop this pause's check so the next pause can run."""
+        self._generation += 1
+        self._queued_audio = None
+        self._pending = None
+        self._checked_this_pause = False
+        self._scored_probability = None
+        self._scored_infer_s = None
+
+    def _use_smart(self):
+        return (self.turn_detection and self._turn_model is not None
+                and not self._fallback)
+
+    def _consider_smart(self):
+        if self._pending is not None and self.silence_count > 0:
+            probability, infer_s, failed = self._pending
+            self._pending = None
+            self._scored_infer_s = infer_s
+            if failed or probability is None:
+                self._scored_probability = None
+                self._fallback = True
+            else:
+                self._scored_probability = float(probability)
+                if self._scored_probability >= self.turn_complete_threshold:
+                    return self._finish('smart_turn_complete')
+        if self._fallback:
+            if self.silence_count >= self.end_silence_chunks:
+                return self._finish('fixed_silence')
+            return None
+        if self.silence_count >= self.max_silence_chunks:
+            return self._finish('max_silence')
+        if (self.silence_count >= self.turn_check_chunks
+                and not self._checked_this_pause
+                and self._queued_audio is None):
+            self._checked_this_pause = True
+            self._queued_audio = self._snapshot()
+            self._queued_generation = self._generation
+        return None
+
+    def _feed_locked(self, audio_f32, prob):
         if not self.in_speech:
             self.pre_roll.append(audio_f32)
             if prob > self.vad_threshold:
@@ -115,11 +218,70 @@ class UtteranceSegmenter:
                 return None, 'start'
             return None, None
         self.speech_chunks.append(audio_f32)
-        self.silence_count = self.silence_count + 1 if prob < self.silence_threshold else 0
-        if (self.silence_count >= self.end_silence_chunks
-                or len(self.speech_chunks) >= self.max_chunks):
-            return self._finish(), 'end'
+        if prob < self.silence_threshold:
+            self.silence_count += 1
+        else:
+            if self.silence_count > 0:
+                self._abandon_pause()
+            self.silence_count = 0
+        if self._use_smart():
+            ended = self._consider_smart()
+            if ended is not None:
+                return ended
+        elif self.silence_count >= self.end_silence_chunks:
+            return self._finish('fixed_silence')
+        if len(self.speech_chunks) >= self.max_chunks:
+            return self._finish('max_length')
         return None, None
+
+    def feed(self, audio_f32, prob):
+        with self._lock:
+            return self._feed_locked(audio_f32, prob)
+
+    def _take_queued(self):
+        with self._lock:
+            audio = self._queued_audio
+            generation = self._queued_generation
+            self._queued_audio = None
+            return audio, generation
+
+    def _infer(self, audio, generation):
+        started = time.perf_counter()
+        failed = False
+        probability = None
+        try:
+            probability = float(self._turn_model(audio))
+            if not math.isfinite(probability):
+                failed = True
+                probability = None
+        except Exception as exc:  # noqa: BLE001 — model faults fall back to silence
+            failed = True
+            probability = None
+            if self._on_turn_error is not None:
+                try:
+                    self._on_turn_error(exc)
+                except Exception:  # noqa: BLE001
+                    pass
+        infer_s = time.perf_counter() - started
+        with self._lock:
+            if generation != self._generation:
+                return
+            self._pending = (probability, infer_s, failed)
+
+    def run_check(self):
+        """Run the injected model once, on this thread. No-op if none is queued."""
+        audio, generation = self._take_queued()
+        if audio is None:
+            return
+        self._infer(audio, generation)
+
+    def start_check_thread(self):
+        """Run a queued check off the audio thread. No-op if none is queued."""
+        audio, generation = self._take_queued()
+        if audio is None:
+            return
+        threading.Thread(
+            target=self._infer, args=(audio, generation), daemon=True).start()
 
 
 def voice_to_wav_bytes(voice, text: str) -> bytes:
@@ -179,6 +341,12 @@ def main(args=None) -> None:
             self.declare_parameter('turn_out_topic', '/voice/turn_out')
             self.declare_parameter('stream_replies', True)
             self.declare_parameter('reply_stream_topic', '/voice/reply_stream')
+            self.declare_parameter('turn_detection', True)
+            self.declare_parameter('turn_model_path', DEFAULT_TURN_MODEL_PATH)
+            self.declare_parameter('turn_check_silence_ms', TURN_CHECK_SILENCE_MS)
+            self.declare_parameter('turn_complete_threshold', TURN_COMPLETE_THRESHOLD)
+            self.declare_parameter('max_silence_ms', MAX_SILENCE_MS)
+            self.declare_parameter('end_silence_ms', END_SILENCE_MS)
 
             self.host = self.get_parameter('host').value
             self.port = int(self.get_parameter('port').value)
@@ -193,6 +361,14 @@ def main(args=None) -> None:
             turn_out_topic = self.get_parameter('turn_out_topic').value
             self._stream_replies = bool(self.get_parameter('stream_replies').value)
             reply_stream_topic = self.get_parameter('reply_stream_topic').value
+            self._turn_detection = bool(self.get_parameter('turn_detection').value)
+            turn_model_path = self.get_parameter('turn_model_path').value
+            self._turn_check_silence_ms = float(
+                self.get_parameter('turn_check_silence_ms').value)
+            self._turn_complete_threshold = float(
+                self.get_parameter('turn_complete_threshold').value)
+            self._max_silence_ms = float(self.get_parameter('max_silence_ms').value)
+            self._end_silence_ms = float(self.get_parameter('end_silence_ms').value)
 
             self.get_logger().info('Loading Silero VAD (ONNX)...')
             self._vad_lock = threading.Lock()
@@ -213,6 +389,9 @@ def main(args=None) -> None:
 
             self.get_logger().info(f'Loading Piper voice {voice_path}...')
             self.voice = load_piper_voice(voice_path)
+            self._turn_model = None
+            if self._turn_detection:
+                self._turn_model = self._load_turn_model(turn_model_path)
 
             self._text_pub = self.create_publisher(String, text_in, 10)
             self.create_subscription(String, text_out, self._on_text_out, 10)
@@ -238,6 +417,25 @@ def main(args=None) -> None:
             self._thread = threading.Thread(target=self._run_loop, daemon=True)
             self._thread.start()
             self._loop_ready.wait(timeout=10)
+
+        def _load_turn_model(self, path):
+            try:
+                from deskbot_voice.smart_turn import SmartTurnModel
+                model = SmartTurnModel(path)
+                self.get_logger().info(
+                    f'Smart Turn ready ({model.path}, '
+                    f'warmup {model.warmup_ms:.0f} ms)')
+                return model
+            except Exception as exc:  # noqa: BLE001 — missing model must not kill voice
+                self.get_logger().warning(
+                    f'Smart Turn unavailable ({exc}); '
+                    'falling back to fixed silence')
+                return None
+
+        def _log_turn_error(self, exc) -> None:
+            self.get_logger().warning(
+                f'Smart Turn inference failed ({exc}); '
+                'using fixed silence for this utterance')
 
         # ---------- ROS side ----------
         def _on_turn_out(self, msg: String) -> None:
@@ -415,7 +613,16 @@ def main(args=None) -> None:
             self.get_logger().info(f'Audio client connected: {peer}')
             # Each connection gets its own VAD instance and segmenter.
             vad = self._load_vad(onnx=True)
-            seg = UtteranceSegmenter(vad_threshold=self.vad_threshold)
+            seg = UtteranceSegmenter(
+                vad_threshold=self.vad_threshold,
+                end_silence_chunks=chunks_for_ms(self._end_silence_ms),
+                turn_detection=self._turn_detection,
+                turn_model=None if self._turn_model is None else self._turn_model.predict,
+                turn_check_chunks=chunks_for_ms(self._turn_check_silence_ms),
+                max_silence_chunks=chunks_for_ms(self._max_silence_ms),
+                turn_complete_threshold=self._turn_complete_threshold,
+                on_turn_error=self._log_turn_error,
+            )
             # Arrival time of the last chunk that still counted as speech.
             last_voice_at = None
             try:
@@ -431,6 +638,7 @@ def main(args=None) -> None:
                                    SAMPLE_RATE).item()
                     was_in_speech = seg.in_speech
                     clip, event = seg.feed(audio_f32, prob)
+                    seg.start_check_thread()
                     if event == 'start' or (
                             was_in_speech and prob >= seg.silence_threshold):
                         last_voice_at = now
@@ -438,9 +646,19 @@ def main(args=None) -> None:
                         self.get_logger().info('Speech started, listening...')
                     elif event == 'end':
                         vad.reset_states()
+                        reason = seg.last_end_reason or 'fixed_silence'
+                        if seg.last_eot_probability is None:
+                            self.get_logger().info(f'Utterance ended ({reason})')
+                        else:
+                            self.get_logger().info(
+                                f'Utterance ended ({reason}, '
+                                f'p={seg.last_eot_probability:.2f})')
                         timing = None
                         if self._latency_logging:
                             timing = VoiceTurnLog(new_turn_id())
+                            timing.end_reason = seg.last_end_reason
+                            timing.eot_probability = seg.last_eot_probability
+                            timing.eot_infer_ms = seg.last_eot_infer_ms
                             timing.mark(
                                 'last_voice',
                                 now if last_voice_at is None else last_voice_at)
