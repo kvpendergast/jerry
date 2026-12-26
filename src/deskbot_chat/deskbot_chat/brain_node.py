@@ -16,6 +16,12 @@ turn id. The same id comes back on /voice/turn_out just before /text_out,
 with the brain's timestamps. /text_in and /text_out stay plain text.
 A line typed on the terminal has no envelope, so its id is left empty.
 
+When stream_replies is on, each finished sentence is also published on
+/voice/reply_stream as it is ready, then one end message whose text is the
+full reply. /text_out is still that full reply, once, at the end. Replies
+that are not generated as a stream (attention, a confirmation, an error)
+are one sentence plus end on the same topic, so they are still spoken.
+
 remember_person, find_new_person, focus_on, and stop_focus are tools on
 that same path. focus_on, find_new_person, and a remember_person search
 publish /attention_request and return. The outcome is read later from
@@ -35,14 +41,18 @@ from deskbot_interfaces.msg import AttentionRequest, PersonEvent, TrackedPersonA
 from deskbot_interfaces.srv import BindName, ListPeople
 from std_msgs.msg import String
 
-from deskbot_chat.llm import MAX_TURNS, DeskbotLlm
+from deskbot_chat.llm import MAX_TURNS, DeskbotLlm, PartialReplyError
+from deskbot_chat.sentences import split_sentences
 
 try:
     from deskbot_voice.latency import (
+        REPLY_STREAM_TOPIC,
         TURN_IN_TOPIC,
         TURN_OUT_TOPIC,
         TurnMatcher,
+        encode_reply_event,
         encode_turn_out,
+        new_turn_id,
     )
 except ImportError:  # source checkout, before this package is installed
     import sys
@@ -56,10 +66,13 @@ except ImportError:  # source checkout, before this package is installed
         if _voice_path not in deskbot_voice.__path__:
             deskbot_voice.__path__.append(_voice_path)
     from deskbot_voice.latency import (
+        REPLY_STREAM_TOPIC,
         TURN_IN_TOPIC,
         TURN_OUT_TOPIC,
         TurnMatcher,
+        encode_reply_event,
         encode_turn_out,
+        new_turn_id,
     )
 from deskbot_chat.llm_config import (
     default_base_url_from_env,
@@ -173,17 +186,22 @@ class BrainNode(Node):
         self.declare_parameter('base_url', default_base_url_from_env())
         self.declare_parameter('system_prompt', DEFAULT_SYSTEM_PROMPT)
         self.declare_parameter('latency_logging', True)
+        self.declare_parameter('stream_replies', True)
         self.model = self.get_parameter('model').get_parameter_value().string_value
         self.base_url = self.get_parameter('base_url').get_parameter_value().string_value
         self.system_prompt = (
             self.get_parameter('system_prompt').get_parameter_value().string_value)
         self._latency_logging = bool(self.get_parameter('latency_logging').value)
+        self._stream_replies = bool(self.get_parameter('stream_replies').value)
         self.llm_config = resolve_config(self.model, self.base_url)
         self.model = self.llm_config.model_id
         # Depth 10 is the default queue size.
         self.create_subscription(String, '/text_in', self.on_text_in, 10)
         self.create_subscription(PersonEvent, '/person_events', self.on_person_event, 10)
         self._reply_pub = self.create_publisher(String, '/text_out', 10)
+        self._stream_pub = None
+        if self._stream_replies:
+            self._stream_pub = self.create_publisher(String, REPLY_STREAM_TOPIC, 20)
         self._turns = None
         self._turn_out_pub = None
         if self._latency_logging:
@@ -222,6 +240,11 @@ class BrainNode(Node):
         self._history: list = []
         # Worker-only. Set for the text item currently in _dispatch.
         self._llm_marks = None
+        self._turn_timing = None
+        self._turn_cache = ''
+        self._turn_lookup_text = ''
+        # (reply_id, next seq) once a streamed reply has emitted sentences.
+        self._stream_state = None
         self.llm = DeskbotLlm(
             config=self.llm_config,
             instructions=self.system_prompt,
@@ -314,11 +337,70 @@ class BrainNode(Node):
             marks['llm_start'] = time.time()
         start_history = list(self._history)
         try:
-            content, self._history = self.llm.complete_turn(text, self._history)
+            if self._stream_replies:
+                content, self._history = self._speak_stream(text)
+            else:
+                content, self._history = self.llm.complete_turn(text, self._history)
+        except PartialReplyError:
+            self._history = start_history
+            raise
         except Exception:
             self._history = start_history
             raise
         return content
+
+    def _speak_stream(self, text: str) -> tuple[str, list]:
+        reply_id = new_turn_id()
+        seq = {'n': 0}
+
+        def on_sentence(sentence: str) -> None:
+            timing = None
+            if seq['n'] == 0 and isinstance(self._llm_marks, dict):
+                self._llm_marks['first_sentence'] = time.time()
+                timing = self._timing_snapshot()
+            self._publish_event(
+                self._lookup_turn_id(), reply_id, seq['n'], 'sentence', sentence, timing)
+            seq['n'] += 1
+            self._stream_state = (reply_id, seq['n'])
+
+        def on_text(_fragment: str) -> None:
+            if isinstance(self._llm_marks, dict) and 'llm_first_token' not in self._llm_marks:
+                self._llm_marks['llm_first_token'] = time.time()
+
+        return self.llm.stream_turn(text, self._history, on_sentence, on_text)
+
+    def _lookup_turn_id(self) -> str:
+        if self._turn_cache:
+            return self._turn_cache
+        if not self._turn_lookup_text or self._turns is None:
+            return ''
+        found = self._turns.take_for_text(self._turn_lookup_text)
+        if found:
+            self._turn_cache = found
+        return self._turn_cache
+
+    def _timing_snapshot(self) -> dict:
+        snap = {}
+        if isinstance(self._turn_timing, dict):
+            snap.update(self._turn_timing)
+        if isinstance(self._llm_marks, dict):
+            snap.update(self._llm_marks)
+        return snap
+
+    def _publish_event(
+        self,
+        turn_id: str,
+        reply_id: str,
+        seq: int,
+        kind: str,
+        text: str,
+        timing: dict | None,
+    ) -> None:
+        if self._stream_pub is None:
+            return
+        message = String()
+        message.data = encode_reply_event(turn_id, reply_id, seq, kind, text, timing)
+        self._stream_pub.publish(message)
 
     def _remember_only(self, text: str) -> None:
         self._history = self.llm.remember_user(text, self._history)
@@ -661,30 +743,42 @@ class BrainNode(Node):
                 item = self._pending.get(timeout=0.2)
             except queue.Empty:
                 continue
-            turn_id = ''
+            # A direct _dispatch from a test may have left stream state behind.
+            self._stream_state = None
+            self._turn_cache = ''
+            self._turn_lookup_text = ''
+            self._turn_timing = None
             timing = None
             if self._latency_logging and item[0] == 'text':
                 # The envelope is usually already queued. If it arrives while
                 # the model runs, take_for_text is tried again before publish.
-                turn_id = self._turns.take_for_text(item[1]) if self._turns else ''
+                self._turn_lookup_text = item[1]
                 timing = {'brain_received': time.time()}
+                self._turn_timing = timing
                 self._llm_marks = {}
             try:
                 reply = self._dispatch(item)
+            except PartialReplyError as exc:
+                # Sentences already published stay spoken. Do not repeat them
+                # and do not replace them with UNREACHABLE.
+                self.get_logger().error(
+                    f'LLM stream failed after a partial reply: {redact_secrets(str(exc))}')
+                reply = exc.spoken
             except Exception as exc:  # noqa: BLE001 — any failure becomes a spoken reply
                 self.get_logger().error(f'LLM request failed: {redact_secrets(str(exc))}')
                 reply = UNREACHABLE
             finally:
+                stream_state = self._stream_state
+                self._stream_state = None
                 if timing is not None:
                     timing.update(self._llm_marks or {})
-                    if not turn_id and self._turns is not None:
-                        turn_id = self._turns.take_for_text(item[1])
-                    # Non-streaming calls cannot see the first token.
-                    # llm_first_token is left unset and the summary prints n/a.
                     timing['llm_done'] = time.time()
+                turn_id = self._lookup_turn_id() if timing is not None else ''
                 self._llm_marks = None
+                self._turn_timing = None
+                self._turn_lookup_text = ''
             if reply:
-                self._publish(reply, turn_id, timing)
+                self._publish(reply, turn_id, timing, stream_state=stream_state)
 
     def _dispatch(self, item) -> str:
         kind = item[0]
@@ -705,7 +799,21 @@ class BrainNode(Node):
             return missing
         return self._speak(line)
 
-    def _publish(self, text: str, turn_id: str = '', timing: dict | None = None) -> None:
+    def _publish(
+        self,
+        text: str,
+        turn_id: str = '',
+        timing: dict | None = None,
+        stream_state=None,
+    ) -> None:
+        # Sentences already went out during the model call. The end message
+        # carries the full reply. Any other spoken line is one sentence plus end.
+        if self._stream_replies and self._stream_pub is not None:
+            if stream_state is None:
+                self._publish_whole_stream(turn_id, text, timing)
+            else:
+                reply_id, seq = stream_state
+                self._publish_event(turn_id, reply_id, seq, 'end', text, timing)
         # Envelope first. /text_out stays the plain reply for terminal_node.
         if self._turn_out_pub is not None:
             envelope = String()
@@ -714,6 +822,22 @@ class BrainNode(Node):
         reply = String()
         reply.data = text
         self._reply_pub.publish(reply)
+
+    def _publish_whole_stream(self, turn_id: str, text: str, timing: dict | None) -> None:
+        sentences = split_sentences(text)
+        if not sentences:
+            return
+        reply_id = new_turn_id()
+        for index, sentence in enumerate(sentences):
+            self._publish_event(
+                turn_id,
+                reply_id,
+                index,
+                'sentence',
+                sentence,
+                timing if index == 0 else None,
+            )
+        self._publish_event(turn_id, reply_id, len(sentences), 'end', text, timing)
 
 
 def main(args=None) -> None:

@@ -90,6 +90,7 @@ def test_summary_formats_present_stages_and_leaves_first_token_blank():
         ' | to_brain 3'
         ' | brain_wait 1'
         ' | llm_first_token n/a'
+        ' | first_sentence n/a'
         ' | llm_total 1510'
         ' | reply_to_voice 2'
         ' | tts 150'

@@ -1,21 +1,21 @@
 """PydanticAI chat layer for brain_node.
 
-complete_turn() is the path brain_node uses today: one worker-thread call,
-tool loop, conversation history in, spoken string out. stream_turn() is the
-hook for a later TTS PR; it uses the same agent, history, and tool
-short-circuit so token or sentence streaming can be wired without changing
-the ROS node boundary.
+complete_turn() runs one worker-thread call: tool loop, conversation history
+in, spoken string out. stream_turn() is the same turn, but model text is
+read from the streamed model request and each finished sentence is handed to
+the caller while the rest is still generating.
 
 Tools that already chose a sentence return {"say": "..."}. After those
 tools run, this layer speaks that sentence and does not wait on another
-model round.
+model round. History stored for a streamed turn matches the non-streaming
+turn: the same tool calls, tool returns, and assistant text.
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from pydantic_ai import Agent, Tool
@@ -23,7 +23,12 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    PartDeltaEvent,
+    PartStartEvent,
     TextPart,
+    TextPartDelta,
+    ToolCallPart,
+    ToolCallPartDelta,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -39,6 +44,7 @@ from deskbot_chat.llm_config import (
     redact_secrets,
     resolve_config,
 )
+from deskbot_chat.sentences import SentenceBuffer, split_sentences
 
 # Keep the robot process quiet and offline-friendly.
 os.environ.setdefault('PYDANTIC_AI_NO_BANNER', '1')
@@ -53,6 +59,18 @@ TOOL_LIMIT_REPLY = 'I hit the tool-call limit before I could finish.'
 
 class LlmError(RuntimeError):
     """A model or provider failure safe to log after redaction."""
+
+
+class PartialReplyError(LlmError):
+    """The stream failed after one or more sentences were already spoken.
+
+    spoken is those sentences joined. The caller publishes that text once
+    and does not emit the sentences again. History is left unchanged.
+    """
+
+    def __init__(self, spoken: str, detail: str = '') -> None:
+        super().__init__(detail or 'stream failed after a partial reply')
+        self.spoken = spoken
 
 
 def user_request(text: str) -> ModelRequest:
@@ -87,6 +105,19 @@ def trim_history(history: Sequence[ModelMessage], max_turns: int = MAX_TURNS) ->
     for turn in turns:
         trimmed.extend(turn)
     return trimmed
+
+
+def _short_circuit(agent_run: Any, node: Any, said: str) -> tuple[str, list[ModelMessage]]:
+    """Speak the tool sentence and store it the same way complete_turn does."""
+    new_history = list(agent_run.all_messages())
+    new_history.append(node.request)
+    new_history.append(assistant_text(said))
+    return said, new_history
+
+
+def _emit_block(text: str, on_sentence: Callable[[str], None]) -> None:
+    for sentence in split_sentences(text):
+        on_sentence(sentence)
 
 
 def say_from_parts(parts: Sequence[Any]) -> str | None:
@@ -197,21 +228,38 @@ class DeskbotLlm:
         """Run one non-streaming turn on the brain worker thread."""
         return self._run(self._complete_turn(text, history))
 
-    async def stream_turn(
+    def stream_turn(
         self,
         text: str,
         history: list[ModelMessage],
-    ) -> AsyncIterator[str]:
-        """Yield spoken text for a future TTS node.
+        on_sentence: Callable[[str], None],
+        on_text: Callable[[str], None] | None = None,
+    ) -> tuple[str, list[ModelMessage]]:
+        """Run one turn and call on_sentence as each sentence completes.
 
-        Tool-chosen sentences are yielded as soon as the tool returns. Other
-        replies currently yield the finished turn; a later change can stream
-        tokens from Agent.run_stream / run_stream_events without touching
-        brain_node tools or attention.
+        on_text receives each streamed text fragment so the caller can stamp
+        the first token. A model with no stream implementation falls back to
+        complete_turn and then splits the finished reply. History matches
+        complete_turn for the same tool calls and spoken text.
+
+        Raises PartialReplyError when some sentences were already delivered
+        and the stream then fails. Raises LlmError when it fails first.
         """
-        reply, _history = await self._complete_turn(text, history)
-        if reply:
-            yield reply
+        if not self._supports_streaming():
+            reply, new_history = self.complete_turn(text, history)
+            for sentence in split_sentences(reply):
+                on_sentence(sentence)
+            return reply, new_history
+        return self._run(self._stream_turn(text, history, on_sentence, on_text))
+
+    def _supports_streaming(self) -> bool:
+        """FunctionModel can stream only when a stream_function was given."""
+        model = self._model
+        if model is None:
+            return False
+        if 'stream_function' in getattr(model, '__dict__', {}) and model.stream_function is None:
+            return False
+        return True
 
     def _run(self, coro):
         loop = self._ensure_loop()
@@ -241,13 +289,45 @@ class DeskbotLlm:
             raise LlmError(redact_secrets(str(exc))) from None
         return reply, trim_history(new_history)
 
+    async def _stream_turn(
+        self,
+        text: str,
+        history: list[ModelMessage],
+        on_sentence: Callable[[str], None],
+        on_text: Callable[[str], None] | None,
+    ) -> tuple[str, list[ModelMessage]]:
+        if self.agent is None or not self.ready:
+            raise LlmError(self.not_ready_reason or 'LLM is not ready')
+        snapshot = list(history)
+        spoken: list[str] = []
+
+        def deliver(sentence: str) -> None:
+            spoken.append(sentence)
+            on_sentence(sentence)
+
+        try:
+            reply, new_history = await self._run_agent_stream(
+                text, snapshot, deliver, on_text)
+        except UsageLimitExceeded:
+            kept = list(snapshot)
+            kept.append(user_request(text))
+            kept.append(assistant_text(TOOL_LIMIT_REPLY))
+            if TOOL_LIMIT_REPLY not in spoken:
+                _emit_block(TOOL_LIMIT_REPLY, deliver)
+            return TOOL_LIMIT_REPLY, trim_history(kept)
+        except Exception as exc:
+            detail = str(exc) if isinstance(exc, LlmError) else redact_secrets(str(exc))
+            if spoken:
+                raise PartialReplyError(' '.join(spoken), detail) from None
+            raise LlmError(detail) from None
+        return reply, trim_history(new_history)
+
     async def _run_agent(
         self,
         text: str,
         history: list[ModelMessage],
     ) -> tuple[str, list[ModelMessage]]:
         assert self.agent is not None
-        said = None
         async with self.agent.iter(
             text,
             deps=self.deps,
@@ -259,11 +339,82 @@ class DeskbotLlm:
                 if Agent.is_model_request_node(node):
                     said = say_from_parts(node.request.parts)
                     if said:
-                        new_history = list(agent_run.all_messages())
-                        new_history.append(node.request)
-                        new_history.append(assistant_text(said))
-                        return said, new_history
+                        return _short_circuit(agent_run, node, said)
                 node = await agent_run.next(node)
             result = agent_run.result
             output = '' if result is None else str(result.output or '').strip()
             return output, list(agent_run.all_messages())
+
+    async def _run_agent_stream(
+        self,
+        text: str,
+        history: list[ModelMessage],
+        on_sentence: Callable[[str], None],
+        on_text: Callable[[str], None] | None,
+    ) -> tuple[str, list[ModelMessage]]:
+        """Same graph as _run_agent, streaming each model request."""
+        assert self.agent is not None
+        async with self.agent.iter(
+            text,
+            deps=self.deps,
+            message_history=history,
+            usage_limits=UsageLimits(request_limit=MAX_TOOL_ROUNDS),
+        ) as agent_run:
+            async for node in agent_run:
+                if not Agent.is_model_request_node(node):
+                    continue
+                said = say_from_parts(node.request.parts)
+                if said:
+                    _emit_block(said, on_sentence)
+                    return _short_circuit(agent_run, node, said)
+                await self._stream_model_text(node, agent_run, on_sentence, on_text)
+            result = agent_run.result
+            output = '' if result is None else str(result.output or '').strip()
+            return output, list(agent_run.all_messages())
+
+    async def _stream_model_text(
+        self,
+        node: Any,
+        agent_run: Any,
+        on_sentence: Callable[[str], None],
+        on_text: Callable[[str], None] | None,
+    ) -> None:
+        """Read one model stream. Text is spoken; a tool call is not."""
+        splitter = SentenceBuffer()
+        speak = True
+        async with node.stream(agent_run.ctx) as handle:
+            async for event in handle:
+                kind, fragment = _stream_fragment(event)
+                if kind == 'tool':
+                    # This response is a tool call. Drop any unfinished
+                    # preamble. Sentences already spoken stay spoken.
+                    speak = False
+                    splitter = SentenceBuffer()
+                    continue
+                if kind != 'text' or not speak or not fragment:
+                    continue
+                if on_text is not None:
+                    on_text(fragment)
+                for sentence in splitter.push(fragment):
+                    on_sentence(sentence)
+        if speak:
+            for sentence in splitter.flush():
+                on_sentence(sentence)
+
+
+def _stream_fragment(event: Any) -> tuple[str, str]:
+    """Classify one model stream event as text, a tool call, or neither."""
+    if isinstance(event, PartStartEvent):
+        part = event.part
+        if isinstance(part, TextPart) and part.content:
+            return 'text', part.content
+        if isinstance(part, ToolCallPart):
+            return 'tool', ''
+        return '', ''
+    if isinstance(event, PartDeltaEvent):
+        delta = event.delta
+        if isinstance(delta, TextPartDelta) and delta.content_delta:
+            return 'text', delta.content_delta
+        if isinstance(delta, ToolCallPartDelta):
+            return 'tool', ''
+    return '', ''

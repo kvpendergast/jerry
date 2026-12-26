@@ -21,6 +21,8 @@ def test_topics_match_brain_convention():
     assert "'latency_topic', '/voice/latency'" in src
     assert "'turn_in_topic', '/voice/turn_in'" in src
     assert "'turn_out_topic', '/voice/turn_out'" in src
+    assert "'stream_replies', True" in src
+    assert "'reply_stream_topic', '/voice/reply_stream'" in src
 
 
 def test_segmenter_ignores_silence():

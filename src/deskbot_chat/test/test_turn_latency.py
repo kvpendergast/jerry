@@ -23,7 +23,7 @@ from std_msgs.msg import String
 
 from deskbot_chat import brain_node
 from deskbot_chat.brain_node import BrainNode
-from deskbot_voice.latency import TURN_OUT_TOPIC, encode_turn_in
+from deskbot_voice.latency import REPLY_STREAM_TOPIC, TURN_OUT_TOPIC, encode_turn_in
 
 models.ALLOW_MODEL_REQUESTS = False
 
@@ -92,6 +92,7 @@ def _string(text: str) -> String:
 def test_latency_parameter_defaults_on():
     source = open(brain_node.__file__, encoding='utf-8').read()
     assert "declare_parameter('latency_logging', True)" in source
+    assert "declare_parameter('stream_replies', True)" in source
 
 
 def test_plain_text_in_without_an_id_replies_as_before(brain):
@@ -146,3 +147,76 @@ def test_turn_in_id_comes_back_on_turn_out_and_text_out_stays_plain(brain):
     assert 'llm_done' in env['timing']
     assert 'brain_received' in env['timing']
     assert env['timing']['llm_done'] >= env['timing']['brain_received']
+
+
+def _wait_subscription(publisher, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if publisher.get_subscription_count() > 0:
+            return
+        time.sleep(0.05)
+    raise RuntimeError('subscription did not connect')
+
+
+def test_streamed_reply_emits_sentences_in_order_and_text_out_once(brain):
+    async def stream(messages, info):
+        yield 'Hi Kyle. '
+        yield 'How are you?'
+
+    def function(messages, info):
+        return ModelResponse(parts=[TextPart('Hi Kyle. How are you?')])
+
+    brain.brain.use_model(FunctionModel(function, stream_function=stream))
+    events = []
+    brain.brain.create_subscription(
+        String, REPLY_STREAM_TOPIC, lambda msg: events.append(msg.data), 20)
+    _wait_subscription(brain.brain._stream_pub)
+
+    brain.brain.on_text_in(_string('hello'))
+    brain.wait_for('Hi Kyle. How are you?')
+    assert brain.text_out.count('Hi Kyle. How are you?') == 1
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and len(events) < 3:
+        time.sleep(0.05)
+    parsed = [json.loads(raw) for raw in events]
+    assert [item['kind'] for item in parsed] == ['sentence', 'sentence', 'end']
+    assert [item['text'] for item in parsed] == [
+        'Hi Kyle.', 'How are you?', 'Hi Kyle. How are you?',
+    ]
+    assert parsed[0]['seq'] == 0
+    assert parsed[1]['seq'] == 1
+    assert parsed[2]['seq'] == 2
+    assert parsed[0]['reply_id'] == parsed[2]['reply_id']
+    assert 'llm_first_token' in parsed[2]['timing']
+    assert 'first_sentence' in parsed[2]['timing']
+    assert 'llm_done' in parsed[2]['timing']
+    assert parsed[2]['timing']['first_sentence'] >= parsed[2]['timing']['llm_first_token']
+
+
+def test_non_model_reply_is_one_sentence_and_stream_off_skips_the_topic(brain):
+    events = []
+    brain.brain.create_subscription(
+        String, REPLY_STREAM_TOPIC, lambda msg: events.append(msg.data), 20)
+    _wait_subscription(brain.brain._stream_pub)
+
+    # Attention-style reply: not a model stream, still one sentence plus end.
+    brain.brain._publish("There's Sam")
+    brain.wait_for("There's Sam")
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and len(events) < 2:
+        time.sleep(0.05)
+    parsed = [json.loads(raw) for raw in events]
+    assert [item['kind'] for item in parsed] == ['sentence', 'end']
+    assert parsed[0]['text'] == "There's Sam"
+    assert parsed[1]['text'] == "There's Sam"
+    assert brain.text_out.count("There's Sam") == 1
+
+    # Old path: no reply-stream messages, /text_out still carries the reply.
+    before = len(events)
+    brain.brain._stream_replies = False
+    brain.brain._publish('plain only')
+    brain.wait_for('plain only')
+    time.sleep(0.2)
+    assert len(events) == before
+    assert brain.text_out.count('plain only') == 1

@@ -3,15 +3,24 @@
 Pure bookkeeping shared by voice_node and brain_node. No ROS imports.
 
 Wall-clock stamps use time.time() so the two processes can be compared on
-one machine. llm_first_token stays unset when the brain's non-streaming
-model call cannot see a token boundary; the summary prints n/a for it.
-end_reason is reserved for a later end-of-turn detector and is omitted
-from the summary until something sets it.
+one machine. llm_first_token is the first streamed text fragment.
+first_sentence is when that sentence was emitted. The summary prints n/a
+when a stamp was never set. end_reason is reserved for a later end-of-turn
+detector and is omitted from the summary until something sets it.
 
 /text_in and /text_out stay plain text. The turn id travels beside them:
 
     /voice/turn_in  {"turn_id", "text"}          just before /text_in
     /voice/turn_out {"turn_id", "text", "timing"} just before /text_out
+
+A streamed reply also publishes /voice/reply_stream. Each message is JSON:
+
+    {"turn_id", "reply_id", "seq", "kind": "sentence", "text", "timing"?}
+    {"turn_id", "reply_id", "seq", "kind": "end", "text": <full reply>, "timing"?}
+
+seq starts at 0 for each reply_id. kind "end" follows the sentences and
+carries the same full string as /text_out. timing, when present, uses the
+brain stamps.
 """
 
 from __future__ import annotations
@@ -24,11 +33,19 @@ import uuid
 TURN_IN_TOPIC = '/voice/turn_in'
 TURN_OUT_TOPIC = '/voice/turn_out'
 LATENCY_TOPIC = '/voice/latency'
+REPLY_STREAM_TOPIC = '/voice/reply_stream'
 
 # Brain stamps copied from /voice/turn_out onto the voice turn.
 # llm_start is the moment the model call begins, so brain_wait and
 # llm_first_token can be told apart. It is not a public stage name.
-BRAIN_STAMPS = ('brain_received', 'llm_start', 'llm_first_token', 'llm_done')
+# first_sentence is when the brain emitted the first spoken sentence.
+BRAIN_STAMPS = (
+    'brain_received',
+    'llm_start',
+    'llm_first_token',
+    'first_sentence',
+    'llm_done',
+)
 
 # (summary label, start stamp, end stamp)
 INTERVALS = (
@@ -37,6 +54,7 @@ INTERVALS = (
     ('to_brain', 'transcript_ready', 'brain_received'),
     ('brain_wait', 'brain_received', 'llm_start'),
     ('llm_first_token', 'llm_start', 'llm_first_token'),
+    ('first_sentence', 'llm_start', 'first_sentence'),
     ('llm_total', 'llm_start', 'llm_done'),
     ('reply_to_voice', 'llm_done', 'reply_received'),
     ('tts', 'reply_received', 'tts_done'),
@@ -169,6 +187,58 @@ def decode_turn_out(payload: str) -> dict | None:
     return {'turn_id': turn_id, 'text': text, 'timing': _clean_timing(timing)}
 
 
+def encode_reply_event(
+    turn_id: str,
+    reply_id: str,
+    seq: int,
+    kind: str,
+    text: str,
+    timing: dict | None = None,
+) -> str:
+    """One /voice/reply_stream message. timing is omitted when it is empty."""
+    body: dict = {
+        'turn_id': turn_id or '',
+        'reply_id': reply_id or '',
+        'seq': int(seq),
+        'kind': kind,
+        'text': text if text is not None else '',
+    }
+    cleaned = _clean_timing(timing)
+    if cleaned:
+        body['timing'] = cleaned
+    return json.dumps(body, ensure_ascii=False, separators=(',', ':'))
+
+
+def decode_reply_event(payload: str) -> dict | None:
+    """Parse a reply-stream message. None when the payload is not one."""
+    data = _load_object(payload)
+    if data is None:
+        return None
+    turn_id = data.get('turn_id', '')
+    reply_id = data.get('reply_id', '')
+    kind = data.get('kind', '')
+    text = data.get('text', '')
+    seq = data.get('seq', None)
+    if (not isinstance(turn_id, str) or not isinstance(reply_id, str)
+            or not isinstance(text, str) or kind not in ('sentence', 'end')):
+        return None
+    if isinstance(seq, bool) or not isinstance(seq, int):
+        return None
+    timing = data.get('timing', {})
+    if timing is None:
+        timing = {}
+    if not isinstance(timing, dict):
+        return None
+    return {
+        'turn_id': turn_id,
+        'reply_id': reply_id,
+        'seq': seq,
+        'kind': kind,
+        'text': text,
+        'timing': _clean_timing(timing),
+    }
+
+
 def _load_object(payload: str) -> dict | None:
     if not isinstance(payload, str):
         return None
@@ -185,6 +255,111 @@ def apply_brain_stamps(turn: VoiceTurnLog, timing: dict | None) -> None:
     """Copy brain stamps onto a voice turn. Voice-side stamps are left alone."""
     for key, value in _clean_timing(timing).items():
         turn.mark(key, value)
+
+
+def merge_audio_stamps(accumulated: dict | None, clip: dict | None) -> dict[str, float]:
+    """Keep the first sentence's tts_done and first_audio_sent.
+
+    Later clips fill only stamps that are not set yet. turn_complete is not
+    inferred here; the caller sets it when the last sentence has been sent.
+    """
+    merged: dict[str, float] = {}
+    for source in (accumulated, clip):
+        if not isinstance(source, dict):
+            continue
+        for key, value in source.items():
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            if key == 'turn_complete':
+                merged[key] = float(value)
+                continue
+            merged.setdefault(key, float(value))
+    return merged
+
+
+def plain_reply_to_speak(stream_replies: bool, covered: bool, text: str) -> str | None:
+    """The /text_out line to speak, or None when the stream already covers it.
+
+    Streaming off always speaks the plain reply. Streaming on speaks it only
+    when no matching end event has been seen, so a reply is never spoken twice.
+    """
+    cleaned = (text or '').strip()
+    if not cleaned:
+        return None
+    if stream_replies and covered:
+        return None
+    return cleaned
+
+
+class StreamAssembler:
+    """Release /voice/reply_stream sentences in seq order for one reply_id.
+
+    An end event is not spoken. Its text is remembered so a later /text_out
+    of the same reply can be dropped. A seq that arrives early is held until
+    the gap in front of it is filled.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._next: dict[str, int] = {}
+        self._held: dict[str, dict[int, dict]] = {}
+        self._covered: set[str] = set()
+
+    def push(self, payload: str) -> tuple[list[str], bool]:
+        """Return (sentences now in order, whether this reply's end was released).
+
+        The end text is covered as soon as the end message is seen, so a
+        reordered /text_out is not spoken while sentences are still held.
+        """
+        event = decode_reply_event(payload)
+        if event is None:
+            return [], False
+        with self._lock:
+            if event['kind'] == 'end':
+                self._covered.add(event['text'].strip())
+            key = event['reply_id'] or event['turn_id'] or '_'
+            held = self._held.setdefault(key, {})
+            if event['seq'] not in held:
+                held[event['seq']] = event
+            ready: list[str] = []
+            ended = False
+            nxt = self._next.get(key, 0)
+            while nxt in held:
+                current = held.pop(nxt)
+                nxt += 1
+                if current['kind'] == 'sentence':
+                    sentence = current['text'].strip()
+                    if sentence:
+                        ready.append(sentence)
+                elif current['kind'] == 'end':
+                    ended = True
+            self._next[key] = nxt
+            if not held and ended:
+                self._held.pop(key, None)
+            return ready, ended
+
+    def covers(self, text: str) -> bool:
+        cleaned = (text or '').strip()
+        if not cleaned:
+            return False
+        with self._lock:
+            return cleaned in self._covered
+
+
+async def play_ordered(queue, speak) -> None:
+    """Run speak on each queued item, and never start the next one early.
+
+    A None item stops the worker. sentence 2 cannot start until sentence 1's
+    speak coroutine has finished sending.
+    """
+    while True:
+        item = await queue.get()
+        try:
+            if item is None:
+                return
+            await speak(item)
+        finally:
+            queue.task_done()
 
 
 class TurnMatcher:
@@ -229,6 +404,8 @@ class SpeechJob:
         self.settled = False
         self.audio_done = False
         self.logged = False
+        self.streamed = False
+        self.reply_id = ''
         self.audio_stamps: dict[str, float] = {}
 
 
@@ -245,6 +422,7 @@ class ReplyJobs:
         self._open: dict[str, VoiceTurnLog] = {}
         self._envelopes: list[dict] = []
         self._jobs: list[SpeechJob] = []
+        self._by_reply: dict[str, SpeechJob] = {}
 
     def open_turn(self, turn: VoiceTurnLog) -> None:
         if not turn.turn_id:
@@ -255,8 +433,11 @@ class ReplyJobs:
     def on_reply(self, text: str, received_at: float) -> SpeechJob:
         """Register a plain reply. The returned job is what TTS finishes."""
         spoken = (text or '').strip()
-        job = SpeechJob(spoken, received_at)
         with self._lock:
+            existing = self._stream_job_for_text(spoken)
+            if existing is not None:
+                return existing
+            job = SpeechJob(spoken, received_at)
             env = self._pop_envelope(spoken)
             if env is not None:
                 self._bind(job, env)
@@ -264,15 +445,99 @@ class ReplyJobs:
                 self._jobs.append(job)
         return job
 
+    def note_stream_sentence(
+        self,
+        reply_id: str,
+        turn_id: str,
+        received_at: float,
+        timing: dict | None = None,
+    ) -> None:
+        """Record the first streamed sentence as reply_received for its turn."""
+        if not reply_id:
+            return
+        with self._lock:
+            job = self._by_reply.get(reply_id)
+            if job is None:
+                job = SpeechJob('', received_at)
+                job.streamed = True
+                job.reply_id = reply_id
+                self._by_reply[reply_id] = job
+                self._jobs.append(job)
+            self._attach_stream_turn(job, turn_id, timing)
+
+    def note_stream_end(
+        self,
+        reply_id: str,
+        turn_id: str,
+        text: str,
+        timing: dict | None = None,
+    ) -> VoiceTurnLog | None:
+        """Store the full reply. Returns the turn if its audio already finished."""
+        spoken = (text or '').strip()
+        if not reply_id:
+            return None
+        with self._lock:
+            job = self._by_reply.get(reply_id)
+            if job is None:
+                job = SpeechJob(spoken, time.time())
+                job.streamed = True
+                job.reply_id = reply_id
+                self._by_reply[reply_id] = job
+                self._jobs.append(job)
+            job.text = spoken
+            self._attach_stream_turn(job, turn_id, timing)
+            if job.turn is not None and spoken:
+                job.turn.reply = spoken
+            if job.turn is None:
+                job.settled = True
+            env = self._pop_envelope(spoken)
+            if env is not None:
+                if not job.settled:
+                    self._bind(job, env)
+                elif job.turn is not None:
+                    apply_brain_stamps(job.turn, env.get('timing'))
+            return self._maybe_done(job)
+
+    def add_stream_audio(self, reply_id: str, stamps: dict | None) -> None:
+        """Merge clip stamps. The first sentence's send time is kept."""
+        if not reply_id:
+            return
+        with self._lock:
+            job = self._by_reply.get(reply_id)
+            if job is None:
+                return
+            job.audio_stamps = merge_audio_stamps(job.audio_stamps, stamps)
+
+    def complete_stream(self, reply_id: str, turn_complete: float | None = None) -> VoiceTurnLog | None:
+        """The last sentence has been sent. Log the turn when it is settled."""
+        if not reply_id:
+            return None
+        with self._lock:
+            job = self._by_reply.get(reply_id)
+            if job is None:
+                return None
+            if turn_complete is not None and 'first_audio_sent' in job.audio_stamps:
+                job.audio_stamps.setdefault('turn_complete', float(turn_complete))
+            job.audio_done = True
+            return self._maybe_done(job)
+
     def on_envelope(self, payload: str) -> VoiceTurnLog | None:
         """Note a turn_out. Returns a turn whose audio already finished."""
         env = decode_turn_out(payload)
         if env is None:
             return None
         with self._lock:
+            spoken = env['text'].strip()
             for job in self._jobs:
-                if not job.settled and job.text == env['text'].strip():
+                if not job.text or job.text != spoken:
+                    continue
+                if not job.settled:
                     self._bind(job, env)
+                    return self._maybe_done(job)
+                if job.streamed and job.turn is not None:
+                    apply_brain_stamps(job.turn, env.get('timing'))
+                    if not job.turn.reply:
+                        job.turn.reply = spoken
                     return self._maybe_done(job)
             self._envelopes.append(env)
             if len(self._envelopes) > _ENVELOPE_LIMIT:
@@ -290,6 +555,27 @@ class ReplyJobs:
                 job.audio_stamps.setdefault(stage, float(when))
             job.audio_done = True
             return self._maybe_done(job)
+
+    def _stream_job_for_text(self, spoken: str) -> SpeechJob | None:
+        if not spoken:
+            return None
+        for job in self._jobs:
+            if job.streamed and job.text == spoken:
+                return job
+        return None
+
+    def _attach_stream_turn(self, job: SpeechJob, turn_id: str, timing: dict | None) -> None:
+        if not turn_id:
+            return
+        turn = self._open.get(turn_id)
+        if turn is None:
+            return
+        apply_brain_stamps(turn, timing)
+        turn.mark('reply_received', job.received_at)
+        if job.text:
+            turn.reply = job.text
+        job.turn = turn
+        job.settled = True
 
     def _pop_envelope(self, spoken: str) -> dict | None:
         for index, env in enumerate(self._envelopes):
@@ -315,6 +601,8 @@ class ReplyJobs:
         job.logged = True
         if job in self._jobs:
             self._jobs.remove(job)
+        if job.reply_id:
+            self._by_reply.pop(job.reply_id, None)
         turn = job.turn
         if turn is None:
             return None

@@ -7,9 +7,12 @@ complete WAV bytes out) and connects it to the brain:
 
     mic -> WebSocket -> Silero VAD -> faster-whisper -> /voice/turn_in + /text_in
     brain -> /voice/turn_out + /text_out -> Piper TTS -> WAV -> WebSocket
+    brain -> /voice/reply_stream (sentences) -> Piper TTS -> one WAV each
 
-/text_in and /text_out stay plain text. One [latency] line per turn is also
-published as JSON on /voice/latency.
+/text_in and /text_out stay plain text. When stream_replies is on, each
+finished sentence is synthesized as it arrives and sent as its own WAV.
+One [latency] line per turn is also published as JSON on /voice/latency.
+first_audio_sent is the first sentence's WAV, not the last.
 """
 import asyncio
 import collections
@@ -23,11 +26,16 @@ import wave
 
 from deskbot_voice.latency import (
     ReplyJobs,
+    StreamAssembler,
     VoiceTurnLog,
+    decode_reply_event,
     encode_latency,
     encode_turn_in,
     format_summary,
+    merge_audio_stamps,
     new_turn_id,
+    plain_reply_to_speak,
+    play_ordered,
 )
 
 VENV_SITE = os.path.expanduser(
@@ -60,6 +68,9 @@ SILENCE_THRESHOLD = 0.35
 END_SILENCE_CHUNKS = 22  # ~0.7 s of silence ends an utterance
 PRE_ROLL_CHUNKS = 10  # ~320 ms kept before speech starts
 MAX_UTTERANCE_SECONDS = 30
+# /text_out can be reordered ahead of the reply-stream messages that were
+# published first. Wait briefly so a streamed reply is not also spoken whole.
+PLAIN_REPLY_GRACE_S = 0.2
 
 
 class UtteranceSegmenter:
@@ -166,6 +177,8 @@ def main(args=None) -> None:
             self.declare_parameter('latency_topic', '/voice/latency')
             self.declare_parameter('turn_in_topic', '/voice/turn_in')
             self.declare_parameter('turn_out_topic', '/voice/turn_out')
+            self.declare_parameter('stream_replies', True)
+            self.declare_parameter('reply_stream_topic', '/voice/reply_stream')
 
             self.host = self.get_parameter('host').value
             self.port = int(self.get_parameter('port').value)
@@ -178,6 +191,8 @@ def main(args=None) -> None:
             latency_topic = self.get_parameter('latency_topic').value
             turn_in_topic = self.get_parameter('turn_in_topic').value
             turn_out_topic = self.get_parameter('turn_out_topic').value
+            self._stream_replies = bool(self.get_parameter('stream_replies').value)
+            reply_stream_topic = self.get_parameter('reply_stream_topic').value
 
             self.get_logger().info('Loading Silero VAD (ONNX)...')
             self._vad_lock = threading.Lock()
@@ -204,6 +219,12 @@ def main(args=None) -> None:
             self._text_in_topic = text_in
             self._text_out_topic = text_out
             self._replies = ReplyJobs()
+            self._assembler = StreamAssembler()
+            self._stream_audio: dict[str, dict] = {}
+            self._speech_queue = None
+            if self._stream_replies:
+                self.create_subscription(
+                    String, reply_stream_topic, self._on_reply_stream, 20)
             self._turn_in_pub = None
             self._latency_pub = None
             if self._latency_logging:
@@ -226,6 +247,32 @@ def main(args=None) -> None:
             if done is not None:
                 self._emit_latency(done)
 
+        def _on_reply_stream(self, msg: String) -> None:
+            if not self._stream_replies or self._loop is None:
+                return
+            event = decode_reply_event(msg.data)
+            if event is None:
+                return
+            sentences, ended = self._assembler.push(msg.data)
+            now = time.time()
+            reply_id = event['reply_id']
+            if self._latency_logging and sentences:
+                self._replies.note_stream_sentence(
+                    reply_id, event['turn_id'], now, event.get('timing'))
+            if self._latency_logging and event['kind'] == 'end':
+                done = self._replies.note_stream_end(
+                    reply_id, event['turn_id'], event['text'], event.get('timing'))
+                if done is not None:
+                    self._emit_latency(done)
+            for sentence in sentences:
+                self._enqueue({
+                    'op': 'sentence',
+                    'text': sentence,
+                    'reply_id': reply_id,
+                })
+            if ended:
+                self._enqueue({'op': 'end', 'reply_id': reply_id})
+
         def _on_text_out(self, msg: String) -> None:
             text = msg.data.strip()
             if not text:
@@ -234,10 +281,19 @@ def main(args=None) -> None:
                 f'Received from brain on {self._text_out_topic}: {text}')
             if self._loop is None:
                 return
+            if self._stream_replies:
+                if plain_reply_to_speak(
+                        True, self._assembler.covers(text), text) is None:
+                    return
+                received_at = time.time()
+                asyncio.run_coroutine_threadsafe(
+                    self._fallback_plain(text, received_at), self._loop)
+                return
+            received_at = time.time()
             job = None
             if self._latency_logging:
-                job = self._replies.on_reply(text, time.time())
-            asyncio.run_coroutine_threadsafe(self._speak(text, job), self._loop)
+                job = self._replies.on_reply(text, received_at)
+            self._enqueue({'op': 'plain', 'text': text, 'job': job})
 
         def _publish_turn_in(self, turn_id: str, text: str) -> None:
             if self._turn_in_pub is None:
@@ -270,26 +326,65 @@ def main(args=None) -> None:
                 clip, language='en', beam_size=1)
             return ' '.join(seg.text.strip() for seg in segments).strip()
 
-        async def _speak(self, text: str, job=None) -> None:
+        def _enqueue(self, item: dict) -> None:
+            if self._loop is None or self._speech_queue is None:
+                return
+            asyncio.run_coroutine_threadsafe(self._speech_queue.put(item), self._loop)
+
+        async def _fallback_plain(self, text: str, received_at: float) -> None:
+            await asyncio.sleep(PLAIN_REPLY_GRACE_S)
+            chosen = plain_reply_to_speak(
+                True, self._assembler.covers(text), text)
+            if chosen is None:
+                return
+            job = None
+            if self._latency_logging:
+                job = self._replies.on_reply(chosen, received_at)
+            await self._speech_queue.put({'op': 'plain', 'text': chosen, 'job': job})
+
+        async def _handle_speech(self, item: dict) -> None:
+            op = item.get('op')
+            if op == 'plain':
+                await self._speak(item['text'], item.get('job'))
+                return
+            if op == 'sentence':
+                await self._speak_sentence(item['text'], item.get('reply_id') or '')
+                return
+            if op == 'end':
+                await self._finish_stream(item.get('reply_id') or '')
+
+        async def _speak_sentence(self, text: str, reply_id: str) -> None:
+            clip = await self._synthesize_and_send(text)
+            if not self._latency_logging or not reply_id:
+                return
+            merged = merge_audio_stamps(self._stream_audio.get(reply_id), clip)
+            self._stream_audio[reply_id] = merged
+            self._replies.add_stream_audio(reply_id, merged)
+
+        async def _finish_stream(self, reply_id: str) -> None:
+            if not self._latency_logging or not reply_id:
+                self._stream_audio.pop(reply_id, None)
+                return
+            stamps = dict(self._stream_audio.pop(reply_id, {}))
+            complete_at = time.time() if 'first_audio_sent' in stamps else None
+            done = self._replies.complete_stream(reply_id, complete_at)
+            if done is not None:
+                self._emit_latency(done)
+
+        async def _synthesize_and_send(self, text: str) -> dict:
             try:
                 wav_bytes = await asyncio.to_thread(
                     voice_to_wav_bytes, self.voice, text)
             except Exception as exc:  # noqa: BLE001
                 self.get_logger().error(f'TTS failed: {exc}')
-                done = self._replies.finish_audio(job, {})
-                if done is not None:
-                    self._emit_latency(done)
-                return
+                return {}
             tts_done = time.time()
+            stamps = {'tts_done': tts_done}
             clients = list(self._audio_clients)
-            audio_stamps = {'tts_done': tts_done}
             if not clients:
                 self.get_logger().warning(
                     'No audio client connected; reply not spoken')
-                done = self._replies.finish_audio(job, audio_stamps)
-                if done is not None:
-                    self._emit_latency(done)
-                return
+                return stamps
             sent = False
             for ws in clients:
                 try:
@@ -298,14 +393,19 @@ def main(args=None) -> None:
                     self.get_logger().warning(f'Send to audio client failed: {exc}')
                     continue
                 if not sent:
-                    audio_stamps['first_audio_sent'] = time.time()
+                    stamps['first_audio_sent'] = time.time()
                     sent = True
             if sent:
-                audio_stamps['turn_complete'] = time.time()
-            self.get_logger().info(
-                f'Sent spoken reply ({len(wav_bytes)} WAV bytes) to '
-                f'{len(clients)} audio client(s)')
-            done = self._replies.finish_audio(job, audio_stamps)
+                self.get_logger().info(
+                    f'Sent spoken reply ({len(wav_bytes)} WAV bytes) to '
+                    f'{len(clients)} audio client(s)')
+            return stamps
+
+        async def _speak(self, text: str, job=None) -> None:
+            stamps = await self._synthesize_and_send(text)
+            if 'first_audio_sent' in stamps:
+                stamps['turn_complete'] = time.time()
+            done = self._replies.finish_audio(job, stamps)
             if done is not None:
                 self._emit_latency(done)
 
@@ -372,6 +472,9 @@ def main(args=None) -> None:
 
         async def _serve(self) -> None:
             self._loop = asyncio.get_running_loop()
+            self._speech_queue = asyncio.Queue()
+            self._speech_worker = asyncio.create_task(
+                play_ordered(self._speech_queue, self._handle_speech))
             async with websockets.serve(
                     self._handle_client, self.host, self.port, max_size=None):
                 self.get_logger().info(

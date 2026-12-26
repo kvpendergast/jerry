@@ -174,13 +174,28 @@ the same numbers as JSON on `/voice/latency`.
 
 `voice_node` parameters: `latency_logging` (true), `latency_topic`
 (`/voice/latency`), `turn_in_topic` (`/voice/turn_in`), `turn_out_topic`
-(`/voice/turn_out`). `brain_node` parameter: `latency_logging` (true). Text
-typed on the terminal has no turn id. The summary leaves `llm_first_token`
-as `n/a` until a later streaming change can see the first token, and leaves
-room for an end-of-turn reason.
+(`/voice/turn_out`), `stream_replies` (true), `reply_stream_topic`
+(`/voice/reply_stream`). `brain_node` parameters: `latency_logging` (true),
+`stream_replies` (true). Text typed on the terminal has no turn id. The
+summary leaves `llm_first_token` as `n/a` when the model call is not
+streamed, and leaves room for an end-of-turn reason.
 
-Token or sentence streaming into TTS can use `DeskbotLlm.stream_turn()` later
-without changing the tool or attention boundaries.
+With `stream_replies` on, the brain publishes each finished sentence on
+`/voice/reply_stream` while the model is still generating:
+
+```json
+{"turn_id": "3f9a00ab", "reply_id": "a1b2c3d4", "seq": 0, "kind": "sentence", "text": "Hi Kyle."}
+{"turn_id": "3f9a00ab", "reply_id": "a1b2c3d4", "seq": 1, "kind": "end", "text": "Hi Kyle. How are you?"}
+```
+
+`seq` starts at 0 for each `reply_id`. `kind: "end"` carries the full reply,
+the same string published once on `/text_out`. `timing` is included when the
+brain has stamps (`llm_first_token`, `first_sentence`, and the rest).
+`voice_node` synthesizes each sentence into its own WAV, in order, and
+stamps `first_audio_sent` on the first of those. Attention lines, confirmation
+answers, and errors are one sentence plus `end`, so they are still spoken.
+Set `stream_replies` false on both nodes to speak the whole `/text_out` as
+one WAV again.
 
 ## Tests
 
