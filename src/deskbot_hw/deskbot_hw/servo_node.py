@@ -1,4 +1,5 @@
-"""Hardware servo node for deskbot's pan-tilt head.
+"""
+Hardware servo node for deskbot's pan-tilt head.
 
 Same interface as the simulation's servo_node:
   subscribes  /pan_cmd, /tilt_cmd   (std_msgs/Float64, radians, 0 = straight ahead)
@@ -10,8 +11,8 @@ import time
 
 import rclpy
 from rclpy.node import Node
-from std_msgs.msg import Float64
 from smbus import SMBus
+from std_msgs.msg import Float64
 
 # PCA9685 registers
 MODE1 = 0x00
@@ -87,8 +88,10 @@ class ServoNode(Node):
             self, 'pan',
             channel=p('pan_channel', 1).value,
             center_us=p('pan_center_us', 1500).value,
-            sign=p('pan_sign', -1.0).value,          # ROS +pan = left; our servo goes right on higher pulse
-            limit_rad=p('pan_limit', 0.75).value,    # about 43 deg; pulse limits below stop it at 40 left, 30 right (riser, Dec 30)
+            # ROS +pan = left; our servo goes right on higher pulse
+            sign=p('pan_sign', -1.0).value,
+            # about 43 deg; pulse limits below stop it at 40 left, 30 right (riser, Dec 30)
+            limit_rad=p('pan_limit', 0.75).value,
             min_us=p('pan_min_us', 1050).value,
             max_us=p('pan_max_us', 1850).value,
         )
@@ -96,8 +99,10 @@ class ServoNode(Node):
             self, 'tilt',
             channel=p('tilt_channel', 0).value,
             center_us=p('tilt_center_us', 1680).value,
-            sign=p('tilt_sign', -1.0).value,         # ROS +tilt = down; our servo goes up on higher pulse
-            limit_rad=p('tilt_limit', 1.05).value,    # about 60 deg; pulse limits below stop it at 20 down, 60 up (riser, Dec 30)
+            # ROS +tilt = down; our servo goes up on higher pulse
+            sign=p('tilt_sign', -1.0).value,
+            # about 60 deg; pulse limits below stop it at 20 down, 60 up (riser, Dec 30)
+            limit_rad=p('tilt_limit', 1.05).value,
             min_us=p('tilt_min_us', 1430).value,
             max_us=p('tilt_max_us', 2350).value,
         )

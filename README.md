@@ -285,15 +285,17 @@ server also treats the mic audio itself as a barge-in once Silero has heard
 `barge_in_min_speech_ms` of speech during the reply.
 
 The Mac client lives at `tools/deskbot_audio_client.py`. It is a standalone
-script (sounddevice, numpy, websockets) and still defaults to
-`ws://100.106.25.126:8765`.
+script (sounddevice, numpy, websockets). The client reads the server URL
+from `DESKBOT_SERVER_URL` (for example `ws://<gaming-pc-host>:8765`) or
+`--url`.
 
 ```bash
-python tools/deskbot_audio_client.py
-python tools/deskbot_audio_client.py --no-barge-in
-DESKBOT_BARGE_IN=0 python tools/deskbot_audio_client.py
-python tools/deskbot_audio_client.py --barge-threshold 0.12
-python tools/deskbot_audio_client.py --barge-threshold -18dB
+# run on the Mac
+DESKBOT_SERVER_URL=ws://<gaming-pc-host>:8765 python tools/deskbot_audio_client.py
+DESKBOT_SERVER_URL=ws://<gaming-pc-host>:8765 python tools/deskbot_audio_client.py --no-barge-in
+DESKBOT_BARGE_IN=0 DESKBOT_SERVER_URL=ws://<gaming-pc-host>:8765 python tools/deskbot_audio_client.py
+DESKBOT_SERVER_URL=ws://<gaming-pc-host>:8765 python tools/deskbot_audio_client.py --barge-threshold 0.12
+DESKBOT_SERVER_URL=ws://<gaming-pc-host>:8765 python tools/deskbot_audio_client.py --barge-threshold -18dB
 ```
 
 Barge-in is on unless `--no-barge-in` is set or `DESKBOT_BARGE_IN` is

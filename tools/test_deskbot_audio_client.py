@@ -6,14 +6,18 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import numpy as np
+import pytest
 
 from deskbot_audio_client import (
     CHUNK_SAMPLES,
     ClientLogic,
     barge_enabled_from_env,
+    build_parser,
     chunks_for_ms,
+    main,
     parse_level,
     pcm_rms,
+    resolve_server_url,
 )
 
 
@@ -93,3 +97,36 @@ def test_disabled_restores_half_duplex():
     logic.end_drain()
     assert logic.on_mic(chunk, 0.9).forward == [chunk]
     assert barge_enabled_from_env(True) is False
+
+
+def test_server_url_from_env(monkeypatch):
+    monkeypatch.setenv('DESKBOT_SERVER_URL', 'ws://env.test:8765')
+    args = build_parser().parse_args([])
+    assert resolve_server_url(args.url_option, args.url) == 'ws://env.test:8765'
+
+
+def test_url_option_overrides_env(monkeypatch):
+    monkeypatch.setenv('DESKBOT_SERVER_URL', 'ws://env.test:8765')
+    args = build_parser().parse_args(['--url', 'ws://flag.test:8765'])
+    assert resolve_server_url(args.url_option, args.url) == 'ws://flag.test:8765'
+
+
+def test_positional_url_overrides_env(monkeypatch):
+    monkeypatch.setenv('DESKBOT_SERVER_URL', 'ws://env.test:8765')
+    args = build_parser().parse_args(['ws://pos.test:8765'])
+    assert resolve_server_url(args.url_option, args.url) == 'ws://pos.test:8765'
+
+
+def test_url_option_overrides_positional(monkeypatch):
+    monkeypatch.setenv('DESKBOT_SERVER_URL', 'ws://env.test:8765')
+    args = build_parser().parse_args(['--url', 'ws://flag.test:8765', 'ws://pos.test:8765'])
+    assert resolve_server_url(args.url_option, args.url) == 'ws://flag.test:8765'
+
+
+def test_missing_server_url_exits(monkeypatch, capsys):
+    monkeypatch.delenv('DESKBOT_SERVER_URL', raising=False)
+    with pytest.raises(SystemExit) as exc:
+        main([])
+    assert exc.value.code not in (0, None)
+    captured = capsys.readouterr()
+    assert 'DESKBOT_SERVER_URL' in captured.err

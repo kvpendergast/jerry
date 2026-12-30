@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Deskbot audio client: stream the Mac mic to the voice server and play replies.
 
-The server URL defaults to ws://100.106.25.126:8765. Pass another URL as the
-first argument. Needs only sounddevice, numpy, and websockets (the Mac venv
-~/.deskbot-audio-venv has them).
+The server URL is read from DESKBOT_SERVER_URL (for example
+ws://<gaming-pc-host>:8765). Override it with --url, or with a positional
+URL for older command lines. --url wins, then the positional URL, then
+DESKBOT_SERVER_URL. Needs only sounddevice, numpy, and websockets (the Mac
+venv ~/.deskbot-audio-venv has them).
 
 Protocol
 --------
@@ -63,7 +65,6 @@ import wave
 
 import numpy as np
 
-DEFAULT_URL = 'ws://100.106.25.126:8765'
 SAMPLE_RATE = 16000
 CHUNK_SAMPLES = 512  # 1024 bytes of int16 mono
 CHUNK_S = CHUNK_SAMPLES / SAMPLE_RATE
@@ -436,9 +437,22 @@ def _play_interruptible(wav_bytes: bytes, stop_event) -> None:
         time.sleep(0.02)
 
 
+def resolve_server_url(url_option: str | None, positional: str | None) -> str | None:
+    """Return --url, else the positional URL, else DESKBOT_SERVER_URL."""
+    for candidate in (url_option, positional, os.environ.get('DESKBOT_SERVER_URL')):
+        if candidate is not None and str(candidate).strip():
+            return str(candidate).strip()
+    return None
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.split('\n', 1)[0])
-    parser.add_argument('url', nargs='?', default=DEFAULT_URL, help='voice WebSocket URL')
+    parser.add_argument(
+        '--url', dest='url_option', default=None,
+        help='voice WebSocket URL; overrides the positional URL and DESKBOT_SERVER_URL')
+    parser.add_argument(
+        'url', nargs='?', default=None,
+        help='voice WebSocket URL; overrides DESKBOT_SERVER_URL (--url wins if both are set)')
     parser.add_argument(
         '--no-barge-in', action='store_true',
         help='half-duplex, drop the mic while a reply plays (or set DESKBOT_BARGE_IN=0)')
@@ -564,7 +578,13 @@ def _drain_queue(queue: asyncio.Queue) -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    url = resolve_server_url(args.url_option, args.url)
+    if not url:
+        parser.error(
+            'No server URL: set DESKBOT_SERVER_URL '
+            '(e.g. ws://<gaming-pc-host>:8765) or pass --url.')
     logic = ClientLogic(
         barge_in=barge_enabled_from_env(args.no_barge_in),
         threshold=parse_level(args.barge_threshold),
@@ -572,7 +592,7 @@ def main(argv: list[str] | None = None) -> None:
         barge_ms=args.barge_ms,
     )
     try:
-        asyncio.run(run_client(logic, args.url))
+        asyncio.run(run_client(logic, url))
     except KeyboardInterrupt:
         print('\nBye!', flush=True)
 
