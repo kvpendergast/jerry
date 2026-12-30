@@ -41,8 +41,8 @@ class GazeConfig:
     track_max_vel: float = 1.5
     head_max_vel: float = 1.0
     max_accel: float = 6.0
-    pan_limit: float = 1.2
-    tilt_limit: float = 0.4
+    pan_limit: float = 0.5
+    tilt_limit: float = 0.35
     pan_sign: float = 1.0
     tilt_sign: float = 1.0
     lost_timeout_s: float = 5.0

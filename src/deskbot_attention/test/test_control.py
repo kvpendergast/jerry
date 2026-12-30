@@ -39,8 +39,8 @@ from deskbot_attention.control import (
 
 Box = namedtuple('Box', 'x y width height')
 
-PAN_LIMIT = 1.2
-TILT_LIMIT = 0.4
+PAN_LIMIT = 0.5
+TILT_LIMIT = 0.35
 
 
 def test_largest_face_is_biggest_box():
@@ -113,7 +113,9 @@ def test_image_center_is_zero_and_edge_is_half_fov():
     assert image_angle_offset(-0.5, 52.0, 1.0) == pytest.approx(
         -math.atan(0.5 * math.tan(math.radians(26.0))))
 
-    config = _track_config(pan_sign=-1.0, tilt_sign=1.0)
+    # Half of the 41 deg vertical field is 0.358 rad, just past the riser
+    # tilt limit, so this case uses a wider limit and checks the raw offset.
+    config = _track_config(pan_sign=-1.0, tilt_sign=1.0, tilt_limit=1.0)
     motion = GazeMotion()
     seed_motion(motion, 0.0, 0.0, config)
     _look(motion, config, CAMERA_FRAME, 1.0, -1.0, capture_pan=0.0, capture_tilt=0.0)

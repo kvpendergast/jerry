@@ -76,8 +76,8 @@ class GazeNode(Node):
         self.declare_parameter('track_max_vel', 1.5)
         self.declare_parameter('head_max_vel', 1.0)
         self.declare_parameter('max_accel', 6.0)
-        self.declare_parameter('pan_limit', 1.2)
-        self.declare_parameter('tilt_limit', 0.4)
+        self.declare_parameter('pan_limit', 0.5)
+        self.declare_parameter('tilt_limit', 0.35)
         # Matches the real deskbot's pan servo mounting. Flip if the head turns away from faces.
         self.declare_parameter('pan_sign', -1.0)
         self.declare_parameter('tilt_sign', 1.0)

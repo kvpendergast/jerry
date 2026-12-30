@@ -3,7 +3,7 @@
 <package format="3">
   <name>deskbot_bringup</name>
   <version>0.0.0</version>
-  <description>Launch files that start the Deskbot PC-side nodes.</description>
+  <description>Launch files that start the Deskbot PC-side nodes and the Pi-side camera and servo driver.</description>
   <maintainer email="8241296+kvpendergast@users.noreply.github.com">kvpendergast</maintainer>
   <license>MIT</license>
 
@@ -16,6 +16,9 @@
   <exec_depend>deskbot_chat</exec_depend>
   <exec_depend>deskbot_attention</exec_depend>
   <exec_depend>deskbot_voice</exec_depend>
+  <exec_depend>deskbot_hw</exec_depend>
+  <!-- camera_ros is Pi-only: https://github.com/christianrauch/camera_ros version 0.8.1, commit 9a48529d2fe86f08bd2e20729040599f06b79414. It is not installed on the gaming PC; run rosdep there with --skip-keys camera_ros. -->
+  <exec_depend>camera_ros</exec_depend>
 
   <export>
     <build_type>ament_python</build_type>

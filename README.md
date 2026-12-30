@@ -150,6 +150,12 @@ source install/setup.bash
 ros2 launch deskbot_bringup pc.launch.py
 ```
 
+On the Pi, start the camera and the servo driver with
+`ros2 launch deskbot_bringup pi.launch.py`. `deskbot_hw` is that Pi servo
+driver (PCA9685 over I2C). `camera_ros` is Pi-only
+(christianrauch/camera_ros 0.8.1, commit 9a48529); it is not installed on
+the gaming PC, so run rosdep there with `--skip-keys camera_ros`.
+
 Text chat without the camera stack:
 
 ```bash
