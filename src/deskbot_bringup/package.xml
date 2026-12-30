@@ -17,7 +17,7 @@
   <exec_depend>deskbot_attention</exec_depend>
   <exec_depend>deskbot_voice</exec_depend>
   <exec_depend>deskbot_hw</exec_depend>
-  <!-- camera_ros is Pi-only: https://github.com/christianrauch/camera_ros version 0.8.1, commit 9a48529d2fe86f08bd2e20729040599f06b79414. It is not installed on the gaming PC; run rosdep there with --skip-keys camera_ros. -->
+  <!-- camera_ros is Pi-only: https://github.com/christianrauch/camera_ros version 0.8.1, commit 9a48529d2fe86f08bd2e20729040599f06b79414. It is not installed on the gaming PC; run rosdep there with the skip-keys option for camera_ros (see README). -->
   <exec_depend>camera_ros</exec_depend>
 
   <export>
